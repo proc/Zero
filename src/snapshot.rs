@@ -403,7 +403,13 @@ pub fn run(
             "ai" => {
                 panel.push("undo my last commit but keep the changes");
                 panel.asked = panel.title.clone();
-                panel.answer = Some(("git reset --soft HEAD~1".into(), "Moves the branch back one commit and keeps its changes staged.".into()));
+                panel.answer = Some(match std::env::var("ZERO_SNAPSHOT_AI_LONG") {
+                    Ok(_) => (
+                        "./tools/pgo.sh --install".into(),
+                        "It runs the project's PGO build (instrumented build, training run, optimized build) and installs the resulting binary into ~/.local/bin, replacing the one there. Run it from the repository's root; it takes a few minutes the first time, since the training run exercises the parser on the sample corpus.".into(),
+                    ),
+                    Err(_) => ("git reset --soft HEAD~1".into(), "Moves the branch back one commit and keeps its changes staged.".into()),
+                });
             }
             "ai-asking" => {
                 panel.push("undo my last commit but keep the changes");
@@ -412,7 +418,7 @@ pub fn run(
             }
             _ => {}
         }
-        let geo = clips::Geometry::new(width as f32, height as f32, &panel, gpu.scale);
+        let geo = clips::Geometry::new(width as f32, height as f32, &panel, gpu.scale, &mut |t| gpu.ui_text_width(t));
         let full = Rect { x: 0.0, y: 0.0, w: width as f32, h: height as f32 };
         gpu.rect(&mut insts, full, crate::theme::rgba(config.theme.bg, 0.35));
         clips::draw(&mut gpu, &mut insts, &geo, &panel, true);

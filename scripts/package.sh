@@ -29,21 +29,30 @@ else
     ARCH="$(uname -m)"
 fi
 
-# Icon: generated once and cached in assets/.
+# Icon: assets/zero.icns, made from assets/zero-icon.svg (the logo,
+# zero-logo.svg, on a square canvas) whenever the SVG is newer, each size
+# rendered from the vector. That needs rsvg-convert (brew install librsvg);
+# without it, the .icns already in assets/ is used as it is.
 ICNS="assets/zero.icns"
-if [[ ! -f "$ICNS" ]]; then
-    mkdir -p assets
-    TMP="$(mktemp -d)"
-    python3 scripts/icon.py "$TMP/icon.png"
-    SET="$TMP/zero.iconset"
-    mkdir "$SET"
-    for size in 16 32 128 256 512; do
-        sips -z "$size" "$size" "$TMP/icon.png" --out "$SET/icon_${size}x${size}.png" >/dev/null
-        double=$((size * 2))
-        sips -z "$double" "$double" "$TMP/icon.png" --out "$SET/icon_${size}x${size}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$SET" -o "$ICNS"
-    rm -rf "$TMP"
+SVG="assets/zero-icon.svg"
+if [[ -f "$SVG" && ( ! -f "$ICNS" || "$SVG" -nt "$ICNS" ) ]]; then
+    if command -v rsvg-convert >/dev/null; then
+        TMP="$(mktemp -d)"
+        SET="$TMP/zero.iconset"
+        mkdir "$SET"
+        for size in 16 32 128 256 512; do
+            double=$((size * 2))
+            rsvg-convert -w "$size" -h "$size" "$SVG" -o "$SET/icon_${size}x${size}.png"
+            rsvg-convert -w "$double" -h "$double" "$SVG" -o "$SET/icon_${size}x${size}@2x.png"
+        done
+        iconutil -c icns "$SET" -o "$ICNS"
+        rm -rf "$TMP"
+    elif [[ -f "$ICNS" ]]; then
+        echo "warning: $SVG is newer than $ICNS, but rsvg-convert is missing; using $ICNS" >&2
+    else
+        echo "error: rendering $SVG needs rsvg-convert (brew install librsvg)" >&2
+        exit 1
+    fi
 fi
 
 rm -rf "$APP"

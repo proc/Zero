@@ -17,6 +17,9 @@ pub const MAX_HEIGHT: f32 = 0.2;
 pub const VARIABLES: &[(&str, &str)] = &[
     ("session.name", "title"),
     ("session.path", "directory"),
+    ("session.directory", "directory, with ~ for home"),
+    ("session.dirName", "the directory's own name"),
+    ("session.remoteHostname", "host, when not this Mac"),
     ("session.hostname", "host"),
     ("session.username", "user"),
     ("session.jobName", "running program"),

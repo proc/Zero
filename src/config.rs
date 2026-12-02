@@ -222,6 +222,11 @@ pub struct Config {
     pub shell_integration: bool,
     /// Show a mark beside each prompt, coloured by how its command ended.
     pub show_marks: bool,
+    /// The tab and window title: a format like the badge's; empty for the
+    /// title the program set.
+    pub title_format: String,
+    /// Take this Mac's own name out of titles programs set.
+    pub title_hide_local_host: bool,
     /// A large faint label in each pane's corner: see `badge::expand`.
     pub badge: String,
     pub badge_color: Rgb,
@@ -312,6 +317,8 @@ impl Default for Config {
             audible_bell: false,
             shell_integration: true,
             show_marks: true,
+            title_format: String::new(),
+            title_hide_local_host: true,
             badge: String::new(),
             badge_color: [255, 0, 0],
             badge_opacity: 0.5,
@@ -1053,6 +1060,8 @@ impl Config {
         put("audible_bell", self.audible_bell.to_string());
         put("shell_integration", self.shell_integration.to_string());
         put("show_marks", self.show_marks.to_string());
+        put("title", self.title_format.clone());
+        put("title_hide_local_host", self.title_hide_local_host.to_string());
         put("badge", self.badge.clone());
         put("badge_color", to_hex(self.badge_color));
         put("badge_opacity", self.badge_opacity.to_string());
@@ -1210,6 +1219,8 @@ impl Config {
             "audible_bell" => set(&mut self.audible_bell, flag()),
             "shell_integration" => set(&mut self.shell_integration, flag()),
             "show_marks" => set(&mut self.show_marks, flag()),
+            "title" => set(&mut self.title_format, Some(value.to_string())),
+            "title_hide_local_host" => set(&mut self.title_hide_local_host, flag()),
             "badge" => set(&mut self.badge, Some(value.to_string())),
             "badge_color" => set(&mut self.badge_color, parse_hex(value)),
             "badge_opacity" => set(&mut self.badge_opacity, num().map(|v| v.clamp(0.0, 1.0))),
@@ -1498,6 +1509,8 @@ mod tests {
         original.ligatures = false;
         original.show_marks = false;
         original.badge = "\\(session.hostname) # \"x\"".into();
+        original.title_format = "\\(session.dirName) \\(session.jobName)".into();
+        original.title_hide_local_host = false;
         original.badge_color = [1, 2, 3];
         original.badge_opacity = 0.25;
         original.notify_finished = true;

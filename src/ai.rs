@@ -508,14 +508,11 @@ pub fn build(settings: &Settings, key: Option<&str>, system: &str, messages: &[V
     if model.is_empty() {
         return Err("Set the model to ask in Settings \u{2192} AI.".into());
     }
-    let url = |default: String| if endpoint.is_empty() { default } else { endpoint.to_string() };
+    let url = request_url(settings)?;
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
-    let (url, body) = match kind {
+    headers.extend(auth_headers(kind, key.as_deref()));
+    let body = match kind {
         Kind::Anthropic { native } => {
-            headers.push(("anthropic-version".to_string(), "2026-10-21".to_string()));
-            if let Some(key) = key {
-                headers.push(("x-api-key".to_string(), key));
-            }
             let mut body = json!({"model": model, "max_tokens": 16000, "system": system, "messages": messages});
             if !tools.is_empty() {
                 body["tools"] = tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect();
@@ -529,12 +526,9 @@ pub fn build(settings: &Settings, key: Option<&str>, system: &str, messages: &[V
                     body["fallbacks"] = json!("default");
                 }
             }
-            (url("https://api.anthropic.com/v1/messages".into()), body)
+            body
         }
         Kind::OpenAi => {
-            if let Some(key) = key {
-                headers.push(("authorization".to_string(), format!("Bearer {key}")));
-            }
             let mut all = vec![json!({"role": "system", "content": system})];
             all.extend(messages.iter().cloned());
             let mut body = json!({"model": model, "messages": all});
@@ -544,22 +538,212 @@ pub fn build(settings: &Settings, key: Option<&str>, system: &str, messages: &[V
                     .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
                     .collect();
             }
-            (url("https://api.openai.com/v1/chat/completions".into()), body)
+            body
         }
         Kind::Gemini => {
-            if let Some(key) = key {
-                headers.push(("x-goog-api-key".to_string(), key));
-            }
             let mut body = json!({"systemInstruction": {"parts": [{"text": system}]}, "contents": messages});
             if !tools.is_empty() {
                 let declarations: Vec<Value> =
                     tools.iter().map(|t| json!({"name": t.name, "description": t.description, "parameters": t.schema})).collect();
                 body["tools"] = json!([{"functionDeclarations": declarations}]);
             }
-            (url(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")), body)
+            body
         }
     };
     Ok(Request { url, headers, body, kind, timeout: settings.timeout })
+}
+
+/// The headers that say who is asking, in each API's own way.
+fn auth_headers(kind: Kind, key: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Kind::Anthropic { .. } = kind {
+        headers.push(("anthropic-version".to_string(), "2026-10-21".to_string()));
+    }
+    if let Some(key) = key.filter(|k| !k.trim().is_empty()) {
+        headers.push(match kind {
+            Kind::Anthropic { .. } => ("x-api-key".to_string(), key.to_string()),
+            Kind::OpenAi => ("authorization".to_string(), format!("Bearer {key}")),
+            Kind::Gemini => ("x-goog-api-key".to_string(), key.to_string()),
+        });
+    }
+    headers
+}
+
+// ---- models ----------------------------------------------------------------
+
+/// A model the provider offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub id: String,
+    /// Its name for people, when the provider gives one.
+    pub name: String,
+}
+
+/// Where the provider lists its models: beside the address requests go to.
+pub fn models_url(settings: &Settings) -> Result<String, String> {
+    let endpoint = settings.endpoint.trim().trim_end_matches('/');
+    if endpoint.is_empty() {
+        return match settings.provider {
+            Provider::Claude => Ok("https://api.anthropic.com/v1/models?limit=1000".into()),
+            Provider::OpenAi => Ok("https://api.openai.com/v1/models".into()),
+            Provider::Gemini => Ok("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000".into()),
+            Provider::Custom => Err("Set the endpoint's URL to list its models.".into()),
+            Provider::Off => Err("Choose a provider.".into()),
+        };
+    }
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        return Err("The endpoint should start with http:// or https://.".into());
+    }
+    let base = endpoint.split(['?', '#']).next().unwrap_or(endpoint).trim_end_matches('/');
+    let base = REQUEST_PATHS.iter().find_map(|suffix| base.strip_suffix(suffix)).unwrap_or(base);
+    // Google's form: .../v1beta/models/<model>:generateContent
+    let base = match base.find("/models/") {
+        Some(at) => &base[..at],
+        None => base.strip_suffix("/models").unwrap_or(base),
+    };
+    let version = if kind(settings) == Kind::Gemini { "v1beta" } else { "v1" };
+    Ok(format!("{}/models", versioned(base, version)))
+}
+
+/// The paths an endpoint can end in when it is the full address.
+const REQUEST_PATHS: &[&str] = &["/chat/completions", "/completions", "/messages", "/responses"];
+
+/// Whether a path segment names an API version: v1, v1beta, v4.
+fn is_version(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix('v') else { return false };
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && rest[digits..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// `base` with an API version in its path, adding `version` when it has none.
+fn versioned(base: &str, version: &str) -> String {
+    let rest = base.split_once("://").map_or(base, |(_, rest)| rest);
+    let path = rest.split_once('/').map_or("", |(_, path)| path);
+    if path.split('/').any(is_version) {
+        base.to_string()
+    } else {
+        format!("{base}/{version}")
+    }
+}
+
+/// Where requests go. An endpoint that names the full address is used as
+/// it is; one that names only the server, or the API's base, is completed:
+/// `http://localhost:11434` asks `http://localhost:11434/v1/chat/completions`.
+pub fn request_url(settings: &Settings) -> Result<String, String> {
+    let endpoint = settings.endpoint.trim();
+    let kind = kind(settings);
+    let model = settings.model();
+    if endpoint.is_empty() {
+        return match (settings.provider, kind) {
+            (Provider::Custom, _) => Err("Set the endpoint's URL in Settings \u{2192} AI.".into()),
+            (_, Kind::Anthropic { .. }) => Ok("https://api.anthropic.com/v1/messages".into()),
+            (_, Kind::OpenAi) => Ok("https://api.openai.com/v1/chat/completions".into()),
+            (_, Kind::Gemini) => Ok(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")),
+        };
+    }
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        return Err("The endpoint should start with http:// or https://.".into());
+    }
+    let path = endpoint.split(['?', '#']).next().unwrap_or(endpoint).trim_end_matches('/');
+    let full = match kind {
+        Kind::Gemini => path.contains("/models/"),
+        _ => REQUEST_PATHS.iter().any(|suffix| path.ends_with(suffix)),
+    };
+    if full {
+        return Ok(endpoint.to_string());
+    }
+    let base = path.strip_suffix("/models").unwrap_or(path);
+    Ok(match kind {
+        Kind::Anthropic { .. } => format!("{}/messages", versioned(base, "v1")),
+        Kind::OpenAi => format!("{}/chat/completions", versioned(base, "v1")),
+        Kind::Gemini => format!("{}/models/{model}:generateContent", versioned(base, "v1beta")),
+    })
+}
+
+/// The models in a listing, or why there are none.
+pub fn parse_models(provider: Provider, status: u16, body: &str) -> Result<Vec<Model>, String> {
+    let value: Value = serde_json::from_str(body).map_err(|_| {
+        let start: String = body.chars().take(200).collect();
+        format!("Unexpected answer (HTTP {status}): {start}")
+    })?;
+    if !(200..300).contains(&status) {
+        return Err(http_error(status, &value));
+    }
+    let text = |v: &Value, field: &str| v[field].as_str().map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>());
+    let mut models: Vec<(Model, i64)> = Vec::new();
+    if let Some(list) = value["data"].as_array() {
+        // Anthropic's and OpenAI's (and most compatible servers') form.
+        for item in list {
+            let Some(id) = text(item, "id") else { continue };
+            let name = text(item, "display_name").unwrap_or_else(|| id.clone());
+            models.push((Model { id, name }, item["created"].as_i64().unwrap_or(0)));
+        }
+    } else if let Some(list) = value["models"].as_array() {
+        // Google's form, and Ollama's own.
+        for item in list {
+            let methods = item["supportedGenerationMethods"].as_array();
+            if methods.is_some_and(|m| !m.iter().any(|m| m == "generateContent")) {
+                continue;
+            }
+            let Some(raw) = text(item, "name").or_else(|| text(item, "model")).or_else(|| text(item, "id")) else { continue };
+            let id = raw.strip_prefix("models/").unwrap_or(&raw).to_string();
+            let name = text(item, "displayName").unwrap_or_else(|| id.clone());
+            models.push((Model { id, name }, 0));
+        }
+    } else {
+        return Err("The answer had no list of models in it.".into());
+    }
+    if provider == Provider::OpenAi {
+        // OpenAI lists everything it has; keep the ones that chat.
+        const NOT_CHAT: &[&str] =
+            &["embedding", "tts", "whisper", "dall-e", "moderation", "transcribe", "davinci", "babbage", "realtime", "audio", "image", "search"];
+        models.retain(|(m, _)| !NOT_CHAT.iter().any(|word| m.id.contains(word)));
+        models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    Ok(models.into_iter().map(|(m, _)| m).filter(|m| !m.id.trim().is_empty() && seen.insert(m.id.clone())).collect())
+}
+
+/// Ask the provider which models it has (call off the UI thread).
+pub fn fetch_models(settings: &Settings, key: Option<&str>) -> Result<Vec<Model>, String> {
+    let url = models_url(settings)?;
+    if key.is_none_or(|k| k.trim().is_empty()) && settings.provider != Provider::Custom {
+        return Err(format!("Add an API key for {} to list its models.", settings.provider.short()));
+    }
+    let timeout = settings.timeout.min(Duration::from_secs(30));
+    let mut builder = attohttpc::get(&url).timeout(timeout).read_timeout(timeout);
+    for (name, value) in auth_headers(kind(settings), key) {
+        let name = attohttpc::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| format!("Bad header name {name:?}"))?;
+        let value = attohttpc::header::HeaderValue::from_str(&value).map_err(|_| format!("The {name} header has characters that are not allowed."))?;
+        builder = builder.header(name, value);
+    }
+    let response = builder.send().map_err(|e| format!("Could not reach {}: {e}", host(&url)))?;
+    let status = response.status().as_u16();
+    let body = response.text().map_err(|e| format!("Could not read the answer: {e}"))?;
+    parse_models(settings.provider, status, &body)
+}
+
+fn http_error(status: u16, value: &Value) -> String {
+    let message = value["error"]["message"].as_str().or_else(|| value["error"].as_str()).or_else(|| value["message"].as_str());
+    match message {
+        Some(message) => format!("HTTP {status}: {message}"),
+        None => format!("HTTP {status}"),
+    }
+}
+
+/// What Test asks: nothing from the terminal, and a tiny answer.
+pub const TEST_QUESTION: &str = "This is a connection test. Reply with just the word OK.";
+
+/// Test's request: whether the settings and key get an answer. Made even
+/// with AI features off, since the user asked for it and it carries
+/// nothing of theirs.
+pub fn test_request(settings: &Settings, key: Option<&str>) -> Result<Request, String> {
+    let settings = Settings { enabled: true, ..settings.clone() };
+    let mut request = single(&settings, key, "You are being tested.", TEST_QUESTION)?;
+    if let Kind::Anthropic { .. } = request.kind {
+        request.body["max_tokens"] = json!(64);
+    }
+    Ok(request)
 }
 
 /// A request asking one question, without tools.
@@ -599,11 +783,7 @@ pub fn reply(request: &Request, status: u16, body: &str) -> Result<Reply, String
         format!("Unexpected answer (HTTP {status}): {start}")
     })?;
     if !(200..300).contains(&status) {
-        let message = value["error"]["message"].as_str().or_else(|| value["error"].as_str()).or_else(|| value["message"].as_str());
-        return Err(match message {
-            Some(message) => format!("HTTP {status}: {message}"),
-            None => format!("HTTP {status}"),
-        });
+        return Err(http_error(status, &value));
     }
     let text_of = |items: &[Value], field: &str| items.iter().filter_map(|i| i[field].as_str()).collect::<Vec<_>>().join("");
     match request.kind {
@@ -708,7 +888,16 @@ pub fn suggestion(text: &str) -> Result<Suggestion, String> {
             key.trim().trim_matches('*').eq_ignore_ascii_case(name).then(|| rest.trim().trim_start_matches('*').trim().trim_matches('`').trim().to_string())
         })
     };
-    let why = field("WHY").unwrap_or_default();
+    // The reason may go on for more lines, up to the next field.
+    let is_field = |l: &str| l.split_once(':').is_some_and(|(key, _)| ["COMMAND", "WHY"].iter().any(|f| key.trim().trim_matches('*').eq_ignore_ascii_case(f)));
+    let why = match field("WHY") {
+        Some(first) => {
+            let at = lines.iter().position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().trim_matches('*').eq_ignore_ascii_case("WHY"))).unwrap_or(0);
+            let more = lines[at + 1..].iter().take_while(|l| !is_field(l)).filter(|l| !l.is_empty()).copied();
+            std::iter::once(first.as_str()).chain(more).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+        }
+        None => String::new(),
+    };
     let command = match field("COMMAND") {
         Some(command) => command,
         // No form: the first line that is not prose about it.
@@ -716,7 +905,7 @@ pub fn suggestion(text: &str) -> Result<Suggestion, String> {
     };
     // Control characters could do more than type text.
     let command: String = command.chars().filter(|c| !c.is_control()).collect();
-    let why: String = why.chars().filter(|c| !c.is_control()).take(300).collect();
+    let why: String = why.chars().filter(|c| !c.is_control()).take(4000).collect();
     if command.trim().is_empty() {
         return Err(if why.is_empty() { "No command was suggested.".into() } else { why });
     }
@@ -944,5 +1133,112 @@ mod tests {
             assert_eq!(Permission::parse(p.key()), Some(p));
         }
         assert!(CAPABILITIES.iter().enumerate().all(|(i, c)| c.index() == i));
+    }
+
+    #[test]
+    fn lists_models_beside_the_endpoint() {
+        let with = |provider, endpoint: &str| models_url(&Settings { endpoint: endpoint.into(), ..settings(provider) });
+        assert_eq!(with(Provider::Claude, "").unwrap(), "https://api.anthropic.com/v1/models?limit=1000");
+        assert_eq!(with(Provider::OpenAi, "").unwrap(), "https://api.openai.com/v1/models");
+        assert!(with(Provider::Gemini, "").unwrap().starts_with("https://generativelanguage.googleapis.com/v1beta/models"));
+        assert!(with(Provider::Custom, "").is_err());
+        assert_eq!(with(Provider::Custom, "http://localhost:11434/v1/chat/completions").unwrap(), "http://localhost:11434/v1/models");
+        assert_eq!(with(Provider::Custom, "http://localhost:11434/v1/").unwrap(), "http://localhost:11434/v1/models");
+        assert_eq!(with(Provider::Custom, "http://h:1/v1/models?x=1").unwrap(), "http://h:1/v1/models");
+        assert_eq!(with(Provider::Claude, "https://proxy.example/v1/messages").unwrap(), "https://proxy.example/v1/models");
+        assert_eq!(
+            with(Provider::Gemini, "https://proxy.example/v1beta/models/gemini-x:generateContent").unwrap(),
+            "https://proxy.example/v1beta/models"
+        );
+        assert!(with(Provider::Custom, "localhost:11434").is_err());
+    }
+
+    #[test]
+    fn reads_model_lists() {
+        let claude = r#"{"data":[{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","type":"model"},{"id":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5"}],"has_more":false}"#;
+        let models = parse_models(Provider::Claude, 200, claude).unwrap();
+        assert_eq!(models[0], Model { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into() });
+        assert_eq!(models.len(), 2);
+
+        let openai = r#"{"object":"list","data":[{"id":"gpt-old","created":1},{"id":"text-embedding-3-large","created":9},{"id":"gpt-new","created":5},{"id":"gpt-new","created":5}]}"#;
+        let ids: Vec<String> = parse_models(Provider::OpenAi, 200, openai).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gpt-new", "gpt-old"], "newest first, no embeddings, no repeats");
+        // A server of one's own keeps everything, in its order.
+        let ids: Vec<String> = parse_models(Provider::Custom, 200, openai).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gpt-old", "text-embedding-3-large", "gpt-new"]);
+
+        let gemini = r#"{"models":[{"name":"models/gemini-pro","displayName":"Gemini Pro","supportedGenerationMethods":["generateContent"]},{"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}]}"#;
+        assert_eq!(parse_models(Provider::Gemini, 200, gemini).unwrap(), [Model { id: "gemini-pro".into(), name: "Gemini Pro".into() }]);
+        let ollama = r#"{"models":[{"name":"llama3.1:latest","model":"llama3.1:latest"}]}"#;
+        assert_eq!(parse_models(Provider::Custom, 200, ollama).unwrap()[0].id, "llama3.1:latest");
+
+        assert_eq!(parse_models(Provider::Claude, 401, r#"{"error":{"message":"invalid x-api-key"}}"#).unwrap_err(), "HTTP 401: invalid x-api-key");
+        assert!(parse_models(Provider::Custom, 200, "<html>").is_err());
+        assert!(parse_models(Provider::Custom, 200, "{}").is_err());
+    }
+
+    #[test]
+    fn needs_a_key_to_list_models() {
+        let err = fetch_models(&settings(Provider::Claude), None).unwrap_err();
+        assert!(err.contains("API key"), "{err}");
+    }
+
+    #[test]
+    fn tests_even_when_off() {
+        let off = Settings { enabled: false, ..settings(Provider::Claude) };
+        assert!(single(&off, Some("k"), "", "hi").is_err());
+        let test = test_request(&off, Some("k")).unwrap();
+        assert_eq!(test.body["max_tokens"], 64);
+        assert!(test.body.to_string().contains(TEST_QUESTION));
+        assert!(test_request(&settings(Provider::Claude), None).unwrap_err().contains("No API key"));
+        assert!(test_request(&settings(Provider::Off), None).is_err());
+    }
+
+    #[test]
+    fn completes_endpoints_without_a_version() {
+        let url = |provider, format, endpoint: &str| {
+            request_url(&Settings { endpoint: endpoint.into(), format, model: "m".into(), ..settings(provider) })
+        };
+        let openai = |endpoint| url(Provider::Custom, Format::OpenAi, endpoint).unwrap();
+        // Just the server: the version and the path are added.
+        assert_eq!(openai("http://localhost:11434"), "http://localhost:11434/v1/chat/completions");
+        assert_eq!(openai("http://localhost:11434/"), "http://localhost:11434/v1/chat/completions");
+        assert_eq!(openai("https://openrouter.ai/api"), "https://openrouter.ai/api/v1/chat/completions");
+        // A version already there: only the path.
+        assert_eq!(openai("http://localhost:1234/v1"), "http://localhost:1234/v1/chat/completions");
+        assert_eq!(openai("https://open.bigmodel.cn/api/paas/v4"), "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+        // The whole address: kept as it is.
+        assert_eq!(openai("http://h/v1/chat/completions"), "http://h/v1/chat/completions");
+        assert_eq!(openai("http://h/openai/deployments/x/chat/completions?api-version=2024"), "http://h/openai/deployments/x/chat/completions?api-version=2024");
+        // A "v1" in the host name is not a version.
+        assert_eq!(openai("http://v1.example.com"), "http://v1.example.com/v1/chat/completions");
+
+        assert_eq!(url(Provider::Custom, Format::Anthropic, "https://proxy.example").unwrap(), "https://proxy.example/v1/messages");
+        assert_eq!(url(Provider::Claude, Format::OpenAi, "https://proxy.example/v1/messages").unwrap(), "https://proxy.example/v1/messages");
+        assert_eq!(url(Provider::OpenAi, Format::OpenAi, "https://proxy.example").unwrap(), "https://proxy.example/v1/chat/completions");
+        assert_eq!(url(Provider::Gemini, Format::OpenAi, "https://proxy.example").unwrap(), "https://proxy.example/v1beta/models/m:generateContent");
+        assert_eq!(url(Provider::Gemini, Format::OpenAi, "").unwrap(), "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent");
+        assert!(url(Provider::Custom, Format::OpenAi, "localhost:11434").is_err());
+        assert!(url(Provider::Custom, Format::OpenAi, "").is_err());
+
+        // The model list follows the same rule.
+        let models = |endpoint: &str| models_url(&Settings { endpoint: endpoint.into(), ..settings(Provider::Custom) }).unwrap();
+        assert_eq!(models("http://localhost:11434"), "http://localhost:11434/v1/models");
+        assert_eq!(models("https://openrouter.ai/api"), "https://openrouter.ai/api/v1/models");
+        assert_eq!(models("http://localhost:1234/v1/chat/completions"), "http://localhost:1234/v1/models");
+        // And a request built from it goes there.
+        let built = single(&Settings { endpoint: "http://localhost:11434".into(), model: "m".into(), ..settings(Provider::Custom) }, None, "", "hi").unwrap();
+        assert_eq!(built.url, "http://localhost:11434/v1/chat/completions");
+    }
+
+    #[test]
+    fn keeps_the_whole_reason() {
+        let answer = "COMMAND: ./tools/pgo.sh --install\nWHY: It runs the PGO build\n(instrumented build, training run, optimized build)\n\nand installs the binary.";
+        let s = suggestion(answer).unwrap();
+        assert_eq!(s.command, "./tools/pgo.sh --install");
+        assert_eq!(s.why, "It runs the PGO build (instrumented build, training run, optimized build) and installs the binary.");
+        // A reason before the command stops at it.
+        let s = suggestion("WHY: lists it\nCOMMAND: ls").unwrap();
+        assert_eq!((s.command.as_str(), s.why.as_str()), ("ls", "lists it"));
     }
 }

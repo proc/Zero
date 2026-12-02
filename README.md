@@ -668,7 +668,10 @@ opacity:
 | --- | --- |
 | `session.name` | The pane's title |
 | `session.path` | Its working directory |
+| `session.directory` | The same, with `~` for your home |
+| `session.dirName` | Just the directory's own name (`zero` for `~/src/zero`) |
 | `session.hostname`, `session.username` | Host (as the shell reports it, else this machine) and user |
+| `session.remoteHostname` | The host, but only when it isn't this Mac (empty here) |
 | `session.jobName` | The program in the foreground |
 | `session.columns`, `session.rows` | The grid's size |
 | `session.profileName` | The profile's name |
@@ -685,6 +688,36 @@ printf '\033]1337;SetUserVar=gitBranch=%s\007' "$(git branch --show-current | ba
 
 The label is one line, as large as fits half the pane's width and a fifth of
 its height. Emoji in it take the badge's colour.
+
+## Tab titles
+
+A tab (and the window, when the tab is in front) is titled by the program in
+it. Most shells set `user@host: directory`. Each profile can change that in
+Settings → Appearance → Title:
+
+- **Leave out this Mac's name** (on by default): `proc@m1snack: ~/src`
+  shows as `~/src`, `m1snack: vim` as `vim`. Only this Mac's own name, with
+  or without `user@` and `.local`, is taken out. Over `ssh`, the other
+  machine's name stays, so you can still tell where a tab is.
+- **Title:** a format with the same `\(variables)` as badges (see above).
+  Empty keeps the program's title. Some examples:
+
+  | Format | Shows |
+  | --- | --- |
+  | `\(session.dirName) \(session.jobName)` | `zero vim` |
+  | `\(session.remoteHostname) \(session.directory)` | `~/src/zero` here, `devbox ~/app` over ssh |
+  | `\(profile.name): \(session.name)` | `Prod: ~/app` |
+
+  A variable with nothing in it leaves no gap. If the whole format comes out
+  empty, the program's title is used.
+
+```json
+{
+  "name": "Default",
+  "title": "\\(session.dirName) \\(session.jobName)",
+  "title_hide_local_host": true
+}
+```
 
 ## Hotkey window
 
@@ -865,8 +898,9 @@ on in Settings → AI:
 
 In Settings → AI:
 
-- **Consent:** "Enable generative AI features". While it is off, nothing is
-  ever sent anywhere.
+- **Consent:** "Enable generative AI features". While it is off, nothing
+  from your terminal is ever sent. The model list and Test still reach the
+  provider, carrying only your key.
 - **Provider and model:**
 
   | Provider | Default model | Key |
@@ -877,15 +911,34 @@ In Settings → AI:
   | Custom endpoint | (you set it) | optional |
 
   Leave the model empty for the default, or name any model the provider
-  offers.
+  offers. Zero asks the provider (or your endpoint) for its models when the
+  AI tab opens, and again when the provider, endpoint or key changes. Pick
+  one from **Choose**, or press **Refresh** to ask again. The list comes from
+  `/v1/models` beside the endpoint (Ollama, LM Studio and vLLM all answer
+  there). Only the key goes with that request, and nothing from your
+  terminal. For ChatGPT, models that cannot chat (embeddings, speech,
+  images) are left out. If the model you typed is not in the list, the tab
+  says so.
 - **Endpoint:** for the three providers, leave it empty to use their own
-  address, or set it to go through a proxy. For a custom endpoint, give the
-  full URL and its request format. OpenAI chat completions covers Ollama
-  (`http://localhost:11434/v1/chat/completions`), LM Studio, vLLM and most
-  gateways. Anthropic messages covers proxies in front of Claude.
-- **API key:** paste it and press Save. It goes into the macOS Keychain
+  address, or set it to go through a proxy. For a custom endpoint, give its
+  address and request format. The server alone is enough:
+  `http://localhost:11434` is completed to
+  `http://localhost:11434/v1/chat/completions` (or `/v1/messages` for the
+  Anthropic format). `/v1` is added only when the path has no version
+  (`/v1`, `/v1beta`, `/v4`...), and an address that already ends in
+  `/chat/completions` or `/messages` is used as it is. The completed address
+  is shown under the field. OpenAI chat completions covers Ollama, LM
+  Studio, vLLM and most gateways. Anthropic messages covers proxies in front of Claude.
+- **API key:** paste it (Cmd+V works in every field in Settings and in the
+  chat window) and press Save. It goes into the macOS Keychain
   (under "Zero AI"), never into the config file, and is sent only to the
   endpoint it is for.
+- **Connection → Test:** sends one tiny request with the settings shown
+  (it asks the model to reply "OK", with nothing from your terminal). It
+  then says whether it worked, what came back and how long it took, or the
+  error: a wrong key, an unknown model, an endpoint that can't be reached.
+  It works even before AI features are switched on, and each test is a
+  real request on your account.
 - **Saved models:** save the current provider, model and endpoint under a
   name and switch back with one click. Keys stay per provider.
 - **Timeout:** the longest wait for an answer (120 seconds unless you change
@@ -1206,22 +1259,37 @@ protocol (see "Scripting API"), so iTerm2 scripts do not run unchanged.
 
 ## Releasing
 
-`.github/workflows/release.yml` builds a universal app (Apple silicon and
-Intel), runs the tests, packages it with `scripts/package.sh universal` and
-publishes the disk image and its SHA-256 checksum as a GitHub release. To
-release, set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock`
-picks up the new version, commit both, then tag and push:
+`scripts/release.sh` bumps the version in `Cargo.toml` and `Cargo.lock`,
+runs the tests, commits "Release X.Y.Z", tags `vX.Y.Z` and pushes the
+commit and tag together. It asks before pushing.
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+scripts/release.sh patch
 ```
 
-The tag must match the version in `Cargo.toml`. A tag with a hyphen
-(`v0.2.0-beta.1`) becomes a pre-release. Running the workflow by hand from
-the Actions tab builds the disk image and keeps it as a workflow artifact
-without making a release. The app is signed ad hoc, not notarized, so
-macOS warns the first time it is opened from a download: right-click it and
-choose Open.
+`patch` (the default) goes from 0.3.1 to 0.3.2, `minor` to 0.4.0, `major`
+to 1.0.0. A version of its own (`scripts/release.sh 0.4.0-beta.1`) is used
+as given; one with a hyphen becomes a pre-release. `--dry-run` shows what
+would happen, `--yes` skips the question, `--skip-tests` skips the tests,
+and `--watch` follows the build with `gh`. It refuses when there are
+uncommitted changes, when the branch is behind its remote, or when the tag
+already exists.
+
+The tag starts `.github/workflows/release.yml`. That builds a universal app
+(Apple silicon and Intel), runs the tests, packages it with
+`scripts/package.sh universal` and publishes the disk image and its SHA-256
+checksum as a GitHub release, in about 10 minutes. It stops if the tag and
+`Cargo.toml` disagree. Running the workflow by hand from the Actions tab
+builds the disk image and keeps it as a workflow artifact without making a
+release. The app is signed ad hoc, not notarized, so macOS warns the first
+time it is opened from a download: right-click it and choose Open.
+
+The app icon is `zero-logo.svg`. `assets/zero-icon.svg` is the same logo
+full-bleed on a square, without its frame. macOS rounds the corners itself,
+and an icon with transparent margins would be shrunk onto a plain tile.
+`scripts/package.sh` renders `assets/zero.icns` from it when the SVG
+changes, which needs `rsvg-convert` (`brew install librsvg`). The `.icns` is
+committed, so a release build doesn't need it.
 
 ## Support
 

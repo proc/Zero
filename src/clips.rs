@@ -563,25 +563,85 @@ pub struct Geometry {
     field: f32,
     row_h: f32,
     scale: f32,
+    /// Ask AI's answer: lines of the command and of why, each `line_h` tall.
+    answer: Option<(usize, usize)>,
+    line_h: f32,
+    /// Between the field and the footer.
+    body: f32,
+}
+
+/// `text` broken into lines no wider than `width`, at spaces where it can
+/// be, else wherever it must.
+pub fn wrap(text: &str, width: f32, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let joined = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if measure(&joined) <= width {
+            line = joined;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        // A word too long for a line of its own is cut where it must be.
+        for c in word.chars() {
+            let mut longer = line.clone();
+            longer.push(c);
+            if !line.is_empty() && measure(&longer) > width {
+                lines.push(std::mem::take(&mut line));
+                longer = c.to_string();
+            }
+            line = longer;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 impl Geometry {
-    pub fn new(width: f32, height: f32, panel: &Panel, scale: f32) -> Geometry {
+    /// `measure` gives a text's width in the interface font, in pixels.
+    pub fn new(width: f32, height: f32, panel: &Panel, scale: f32, measure: &mut dyn FnMut(&str) -> f32) -> Geometry {
         let row_h = (30.0 * scale).round();
+        let line_h = (21.0 * scale).round();
         let header = (34.0 * scale).round();
         let footer = (30.0 * scale).round();
         let field = (40.0 * scale).round();
         let w = (620.0 * scale).round().min(width - 24.0 * scale).max(1.0);
-        let room = ((height * 0.8 - header - field - footer) / row_h).floor().max(1.0) as usize;
-        let rows = match (&panel.answer, panel.mode) {
-            (Some(_), Mode::Ai) => 2,
-            _ if panel.naming.is_some() => 1,
-            _ => panel.rows().len().max(1),
-        };
-        let count = rows.min(room);
-        let h = header + field + count as f32 * row_h + footer;
+        let most = (height * 0.8 - header - field - footer).max(row_h);
+        let room = (most / row_h).floor().max(1.0) as usize;
+        let (mut count, mut answer, mut body) = (0, None, 0.0);
+        match (&panel.answer, panel.mode) {
+            (Some((command, why)), Mode::Ai) => {
+                // All of it, wrapped, as far as the window allows.
+                let text_w = w - 2.0 * (14.0 * scale).round();
+                let command_lines = wrap(&format!("$ {command}"), text_w, measure).len();
+                let why_lines = if why.trim().is_empty() { 0 } else { wrap(why, text_w, measure).len() };
+                let max_lines = ((most - row_h) / line_h).floor().max(2.0) as usize;
+                let command_lines = command_lines.min(max_lines - 1).max(1);
+                let why_lines = why_lines.min(max_lines - command_lines);
+                answer = Some((command_lines, why_lines));
+                let gap = if why_lines > 0 { (8.0 * scale).round() } else { 0.0 };
+                body = row_h - line_h + (command_lines + why_lines) as f32 * line_h + gap;
+            }
+            _ => {
+                let rows = if panel.naming.is_some() { 1 } else { panel.rows().len().max(1) };
+                count = rows.min(room);
+                body = count as f32 * row_h;
+            }
+        }
+        let h = header + field + body + footer;
         let rect = Rect { x: ((width - w) / 2.0).round(), y: (height * 0.14).round(), w, h };
-        Geometry { panel: rect, count, header, field, row_h, scale }
+        Geometry { panel: rect, count, header, field, row_h, scale, answer, line_h, body }
+    }
+
+    /// Where Ask AI's command is: the part a click takes.
+    fn command_rect(&self) -> Option<Rect> {
+        let (command_lines, _) = self.answer?;
+        let top = self.panel.y + self.header + self.field;
+        Some(Rect { x: self.panel.x, y: top, w: self.panel.w, h: (self.row_h - self.line_h) / 2.0 + command_lines as f32 * self.line_h })
     }
 
     fn first(&self, selected: usize) -> usize {
@@ -601,7 +661,7 @@ impl Geometry {
     pub fn hit(&self, x: f32, y: f32, panel: &Panel) -> Option<usize> {
         if panel.mode == Mode::Ai {
             // The suggested command.
-            return (panel.answer.is_some() && self.row(0).contains(x, y)).then_some(0);
+            return self.command_rect().is_some_and(|r| r.contains(x, y)).then_some(0);
         }
         if panel.naming.is_some() {
             return None;
@@ -669,11 +729,32 @@ pub fn draw(gpu: &mut Gpu, out: &mut Vec<Inst>, geo: &Geometry, panel: &Panel, c
     let rows = panel.rows();
     if let (Mode::Ai, Some((command, why))) = (panel.mode, &panel.answer) {
         // The command suggested, as it would be typed, and why.
-        let (first, second) = (geo.row(0), geo.row(1));
         let fresh = panel.asked == panel.title.trim();
-        let shown = format!("$ {command}");
-        gpu.ui_text(out, &shown, first.x + pad, first.y + first.h / 2.0, first.w - 2.0 * pad, if fresh { fg } else { dim });
-        gpu.ui_text(out, why, second.x + pad, second.y + second.h / 2.0, second.w - 2.0 * pad, dim);
+        let (command_lines, why_lines) = geo.answer.unwrap_or((1, 0));
+        let text_w = rect.w - 2.0 * pad;
+        let measure = &mut |text: &str| gpu.ui_text_width(text);
+        let mut command = wrap(&format!("$ {command}"), text_w, measure);
+        let mut why = if why.trim().is_empty() { Vec::new() } else { wrap(why, text_w, measure) };
+        // More than fits: the last line shown ends in an ellipsis.
+        let clip = |lines: &mut Vec<String>, keep: usize| {
+            if lines.len() > keep && keep > 0 {
+                let rest = lines.split_off(keep).join(" ");
+                lines[keep - 1] = format!("{} {rest}", lines[keep - 1]);
+            }
+            lines.truncate(keep);
+        };
+        clip(&mut command, command_lines);
+        clip(&mut why, why_lines);
+        let mut y = rect.y + geo.header + geo.field + (geo.row_h - geo.line_h) / 2.0 + geo.line_h / 2.0;
+        for line in &command {
+            gpu.ui_text(out, line, rect.x + pad, y, text_w, if fresh { fg } else { dim });
+            y += geo.line_h;
+        }
+        y += (8.0 * s).round();
+        for line in &why {
+            gpu.ui_text(out, line, rect.x + pad, y, text_w, dim);
+            y += geo.line_h;
+        }
     } else if let Some(text) = &panel.naming {
         // What is being saved.
         let r = geo.row(0);
@@ -710,7 +791,7 @@ pub fn draw(gpu: &mut Gpu, out: &mut Vec<Inst>, geo: &Geometry, panel: &Panel, c
         }
     }
 
-    let footer_y = rect.y + geo.header + geo.field + geo.count as f32 * geo.row_h;
+    let footer_y = rect.y + geo.header + geo.field + geo.body;
     gpu.rect(out, Rect { y: footer_y, h: line, ..rect }, theme::rgba(t.divider(), 1.0));
     let center = footer_y + (rect.y + rect.h - footer_y) / 2.0;
     gpu.ui_text(out, panel.footer(), rect.x + pad, center, rect.w - 2.0 * pad, dim);
@@ -838,7 +919,7 @@ mod tests {
         assert!(bare.naming.is_none() && !bare.note.is_empty());
         assert_eq!(bare.accept(), None);
 
-        let geo = Geometry::new(2000.0, 1200.0, &panel, 2.0);
+        let geo = Geometry::new(2000.0, 1200.0, &panel, 2.0, &mut |t| t.len() as f32 * 14.0);
         let row = geo.row(0);
         assert_eq!(geo.hit(row.x + 5.0, row.y + 5.0, &panel), Some(0));
         assert_eq!(geo.hit(row.x + 5.0, row.y - 5.0, &panel), None);

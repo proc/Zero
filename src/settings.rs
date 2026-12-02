@@ -100,6 +100,164 @@ pub struct SettingsUi {
     ai_has_key: Option<(crate::ai::Provider, bool)>,
     /// The name to save the current model under.
     ai_saved_name: String,
+    /// The models the provider offers, fetched when the AI tab shows.
+    ai_models: ModelList,
+    /// Test: the one running or last run.
+    ai_test: ConnectionTest,
+}
+
+/// A test request to the provider, run in the background.
+#[derive(Default)]
+struct ConnectionTest {
+    /// What it was run with, so a result is not shown for other settings.
+    source: Option<crate::ai::Settings>,
+    started: Option<Instant>,
+    pending: Option<std::sync::mpsc::Receiver<(Result<String, String>, Duration)>>,
+    result: Option<(Result<String, String>, Duration)>,
+}
+
+impl ConnectionTest {
+    fn start(&mut self, ctx: &egui::Context, settings: crate::ai::Settings) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.source = Some(settings.clone());
+        self.started = Some(Instant::now());
+        self.pending = Some(rx);
+        self.result = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let key = crate::ai::keys::get(settings.provider);
+            let result = crate::ai::test_request(&settings, key.as_deref()).and_then(|request| {
+                // Say where it went: a wrong address is the usual cause.
+                crate::ai::send_text(&request).map_err(|e| format!("{e} (sent to {})", request.url))
+            });
+            let _ = tx.send((result, started.elapsed()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn tick(&mut self, settings: &crate::ai::Settings) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.result = Some(result);
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.result = Some((Err("The test stopped.".into()), Duration::ZERO));
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Settings that matter to it changed: what it said no longer holds.
+        let same = |a: &crate::ai::Settings, b: &crate::ai::Settings| {
+            (a.provider, &a.model, a.endpoint.trim(), a.format, a.timeout) == (b.provider, &b.model, b.endpoint.trim(), b.format, b.timeout)
+        };
+        if self.pending.is_none() && self.source.as_ref().is_some_and(|s| !same(s, settings)) {
+            *self = ConnectionTest::default();
+        }
+    }
+
+    fn status(&self, provider: crate::ai::Provider, model: &str) -> Option<(String, bool)> {
+        if let Some(started) = self.started.filter(|_| self.pending.is_some()) {
+            return Some((format!("Asking {}\u{2026} {:.0}s", provider.short(), started.elapsed().as_secs_f32().floor()), true));
+        }
+        let (result, took) = self.result.as_ref()?;
+        Some(match result {
+            Ok(answer) => {
+                let words = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut answer: String = words.chars().filter(|c| !c.is_control()).take(60).collect();
+                if answer.len() < words.len() {
+                    answer.push('\u{2026}');
+                }
+                (format!("Connected: {model} answered \u{201c}{answer}\u{201d} in {:.1}s.", took.as_secs_f32()), true)
+            }
+            // (The settings font has no arrow.)
+            Err(e) => (format!("Failed: {}", e.replace('\u{2192}', ">")), false),
+        })
+    }
+}
+
+type ModelSource = (crate::ai::Provider, String, crate::ai::Format, u32);
+
+/// The models the provider says it has, fetched in the background.
+#[derive(Default)]
+struct ModelList {
+    /// What the list was fetched for: provider, endpoint, format, and how
+    /// many times a key was saved or removed.
+    source: Option<ModelSource>,
+    /// What the settings changed to, and when: typing an endpoint waits
+    /// for a pause before asking.
+    wanted: Option<(ModelSource, Instant)>,
+    pending: Option<std::sync::mpsc::Receiver<Result<Vec<crate::ai::Model>, String>>>,
+    result: Option<Result<Vec<crate::ai::Model>, String>>,
+    key_changes: u32,
+}
+
+impl ModelList {
+    const PAUSE: Duration = Duration::from_millis(700);
+
+    /// Take a finished fetch, and start one when the settings call for it.
+    fn tick(&mut self, ctx: &egui::Context, settings: crate::ai::Settings) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.result = Some(result);
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.result = Some(Err("Listing the models stopped.".into()));
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if settings.provider == crate::ai::Provider::Off {
+            return;
+        }
+        let source = (settings.provider, settings.endpoint.trim().to_string(), settings.format, self.key_changes);
+        if self.source.as_ref() == Some(&source) {
+            return;
+        }
+        // The first time, or after Refresh, at once; after a change, once
+        // it has stopped changing.
+        let due = match &self.wanted {
+            _ if self.source.is_none() => true,
+            Some((wanted, since)) if *wanted == source => since.elapsed() >= Self::PAUSE,
+            _ => {
+                self.wanted = Some((source.clone(), Instant::now()));
+                false
+            }
+        };
+        if !due {
+            ctx.request_repaint_after(Self::PAUSE);
+            return;
+        }
+        self.source = Some(source);
+        self.wanted = None;
+        self.result = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let key = crate::ai::keys::get(settings.provider);
+            let _ = tx.send(crate::ai::fetch_models(&settings, key.as_deref()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh(&mut self) {
+        self.source = None;
+        self.wanted = None;
+    }
+
+    fn models(&self) -> &[crate::ai::Model] {
+        match &self.result {
+            Some(Ok(models)) => models,
+            _ => &[],
+        }
+    }
 }
 
 fn style(ctx: &egui::Context) {
@@ -283,6 +441,8 @@ impl SettingsUi {
             ai_note: String::new(),
             ai_has_key: None,
             ai_saved_name: String::new(),
+            ai_models: ModelList::default(),
+            ai_test: ConnectionTest::default(),
         }
     }
 
@@ -628,14 +788,34 @@ impl SettingsUi {
             ui.weak("Blur is only visible when transparency is above zero.");
         }
 
+        section(ui, "Title");
+        grid(ui, "title", |ui| {
+            ui.label("Title");
+            ui.vertical(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut c.title_format).desired_width(420.0).hint_text("The title the program sets"));
+                ui.weak("Shown on the tab and the window. Empty: the title the program in it sets (most shells: user@host: directory).");
+                ui.weak("e.g. \\(session.dirName) \\(session.jobName), or \\(session.remoteHostname) \\(session.directory) to name the host only when away.");
+                ui.weak("Variables: \\(session.name) (the program's title), \\(session.directory), \\(session.dirName), \\(session.path),");
+                ui.weak("\\(session.jobName), \\(session.username), \\(session.hostname), \\(session.remoteHostname), \\(profile.name), \\(user.NAME).");
+            });
+            ui.end_row();
+
+            ui.label("");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut c.title_hide_local_host, "Leave out this Mac's name");
+                let name = crate::title::local_names().first().cloned().unwrap_or_else(|| "this Mac".into());
+                ui.weak(format!("\u{201c}you@{name}: ~/src\u{201d} shows as \u{201c}~/src\u{201d}. Other machines' names stay."));
+            });
+            ui.end_row();
+        });
+
         section(ui, "Badge");
         grid(ui, "badge", |ui| {
             ui.label("Badge");
             ui.vertical(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut c.badge).desired_width(420.0).hint_text("None"));
                 ui.weak("A large faint label in the corner of each pane with this profile.");
-                ui.weak("Variables: \\(session.name), \\(session.path), \\(session.hostname), \\(session.username),");
-                ui.weak("\\(session.jobName), \\(session.profileName), \\(user.NAME) for one the shell set.");
+                ui.weak("Variables: the same as the title's.");
             });
             ui.end_row();
 
@@ -898,7 +1078,7 @@ impl SettingsUi {
             ui.label("Generative AI");
             ui.vertical(|ui| {
                 ui.checkbox(&mut c.ai_enabled, "Enable generative AI features");
-                ui.weak("Off, nothing is ever sent anywhere. On, Zero sends only what each feature below says, to the provider you choose.");
+                ui.weak("Off, nothing from your terminal is ever sent. On, Zero sends only what each feature below says, to the provider you choose.");
             });
             ui.end_row();
         });
@@ -906,6 +1086,13 @@ impl SettingsUi {
         section(ui, "Model");
         let (ai_key, ai_note, ai_has_key) = (&mut self.ai_key, &mut self.ai_note, &mut self.ai_has_key);
         let saved_name = &mut self.ai_saved_name;
+        let models = &mut self.ai_models;
+        models.tick(ui.ctx(), c.ai());
+        let test = &mut self.ai_test;
+        test.tick(&c.ai());
+        if test.pending.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         grid(ui, "ai", |ui| {
             use crate::ai::{Format, Provider, Share, PROVIDERS};
             ui.label("Provider");
@@ -920,8 +1107,43 @@ impl SettingsUi {
                 return;
             }
             ui.label("Model");
-            let hint = if provider == Provider::Custom { "e.g. llama3.1".to_string() } else { provider.default_model().to_string() };
-            ui.add(egui::TextEdit::singleline(&mut c.ai_model).hint_text(hint).desired_width(260.0));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let hint = if provider == Provider::Custom { "e.g. llama3.1".to_string() } else { provider.default_model().to_string() };
+                    ui.add(egui::TextEdit::singleline(&mut c.ai_model).hint_text(hint).desired_width(260.0));
+                    let list = models.models();
+                    ui.add_enabled_ui(!list.is_empty(), |ui| {
+                        egui::ComboBox::from_id_salt("ai_models").selected_text("Choose").width(90.0).height(360.0).show_ui(ui, |ui| {
+                            for model in list {
+                                let label = if model.name != model.id { format!("{}  \u{2014}  {}", model.name, model.id) } else { model.id.clone() };
+                                if ui.selectable_label(c.ai_model.trim() == model.id, label).clicked() {
+                                    c.ai_model = model.id.clone();
+                                }
+                            }
+                        });
+                    });
+                    if ui.add_enabled(models.pending.is_none(), egui::Button::new("Refresh")).on_hover_text("Ask for the list of models again").clicked() {
+                        models.refresh();
+                    }
+                });
+                let status = match &models.result {
+                    _ if models.pending.is_some() => format!("Asking {} for its models\u{2026}", provider.short()),
+                    Some(Ok(list)) if list.is_empty() => format!("{} listed no models.", capitalized(provider.short())),
+                    Some(Ok(list)) => {
+                        let mut status = format!("{} model{} from {}.", list.len(), if list.len() == 1 { "" } else { "s" }, provider.short());
+                        let chosen = c.ai_model.trim();
+                        if !chosen.is_empty() && !list.iter().any(|m| m.id == chosen) {
+                            status.push_str(&format!(" \u{201c}{chosen}\u{201d} is not one of them."));
+                        }
+                        status
+                    }
+                    Some(Err(e)) => e.clone(),
+                    None => String::new(),
+                };
+                if !status.is_empty() {
+                    ui.weak(status);
+                }
+            });
             ui.end_row();
 
             ui.label("Endpoint");
@@ -930,10 +1152,25 @@ impl SettingsUi {
                     Provider::Claude => "https://api.anthropic.com/v1/messages",
                     Provider::OpenAi => "https://api.openai.com/v1/chat/completions",
                     Provider::Gemini => "Google's address for the model",
-                    _ => "http://localhost:11434/v1/chat/completions",
+                    _ => "http://localhost:11434",
                 };
                 ui.add(egui::TextEdit::singleline(&mut c.ai_endpoint).hint_text(hint).desired_width(420.0));
-                if provider != Provider::Custom {
+                let endpoint = c.ai_endpoint.trim();
+                if !endpoint.is_empty() {
+                    // What it is completed to, when it names only the server.
+                    match crate::ai::request_url(&c.ai()) {
+                        Ok(url) if url != endpoint => {
+                            ui.weak(format!("Requests go to {url}"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            ui.colored_label(ui.visuals().error_fg_color, e.replace('\u{2192}', ">"));
+                        }
+                    }
+                }
+                if provider == Provider::Custom {
+                    ui.weak("The server's address is enough: /v1 and the path for the format are added when missing.");
+                } else {
                     ui.weak("Leave empty for the provider's own address; set it to go through a proxy.");
                 }
             });
@@ -967,6 +1204,7 @@ impl SettingsUi {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(ai_key).password(true).hint_text("Paste a key").desired_width(260.0));
                     if ui.add_enabled(!ai_key.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                        models.key_changes += 1;
                         *ai_note = match crate::ai::keys::set(provider, ai_key) {
                             Ok(()) => "Saved in the Keychain.".to_string(),
                             Err(e) => e,
@@ -976,6 +1214,7 @@ impl SettingsUi {
                         *ai_has_key = None;
                     }
                     if ui.add_enabled(saved, egui::Button::new("Remove")).clicked() {
+                        models.key_changes += 1;
                         *ai_note = match crate::ai::keys::delete(provider) {
                             Ok(()) => "Removed from the Keychain.".to_string(),
                             Err(e) => e,
@@ -987,6 +1226,22 @@ impl SettingsUi {
                     ui.weak(ai_note.as_str());
                 }
                 ui.weak("Keys are kept in the macOS Keychain, never in the config file.");
+            });
+            ui.end_row();
+
+            ui.label("Connection");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(test.pending.is_none(), egui::Button::new("Test")).clicked() {
+                        test.start(ui.ctx(), c.ai());
+                    }
+                    ui.weak("Asks the model to reply \u{201c}OK\u{201d}, with nothing from your terminal.");
+                });
+                let settings = c.ai();
+                if let Some((status, ok)) = test.status(provider, &settings.model()) {
+                    let colour = if ok { ui.visuals().weak_text_color() } else { ui.visuals().error_fg_color };
+                    ui.add(egui::Label::new(egui::RichText::new(status).color(colour)).wrap());
+                }
             });
             ui.end_row();
 
@@ -1506,6 +1761,26 @@ pub fn snapshot(out: &str, tab: Option<&str>, store: &Store) -> Result<()> {
             .ok_or_else(|| anyhow!("unknown settings tab {name:?}"))?;
     }
 
+    if ui.tab == Tab::Ai {
+        // Let the model list arrive, so the picture shows it.
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            ui.ai_models.tick(&ctx, ui.config.ai());
+            if ui.ai_models.pending.is_none() || Instant::now() > until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Diagnostic: ZERO_SNAPSHOT_AI_TEST=1 presses Test and shows its result.
+        if std::env::var_os("ZERO_SNAPSHOT_AI_TEST").is_some() {
+            ui.ai_test.start(&ctx, ui.config.ai());
+            while ui.ai_test.pending.is_some() && Instant::now() < until + Duration::from_secs(20) {
+                ui.ai_test.tick(&ui.config.ai());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
     render_form(out, &mut ui, egui::vec2(760.0, 600.0))
 }
 
@@ -1579,4 +1854,9 @@ pub fn render_form<U: Form>(out: &str, ui: &mut U, points: egui::Vec2) -> Result
     crate::snapshot::save_texture(&device, &queue, &texture, width, height, out)?;
     println!("wrote {out} ({width}x{height})");
     Ok(())
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

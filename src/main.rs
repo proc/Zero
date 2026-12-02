@@ -37,6 +37,7 @@ mod snapshot;
 mod statusbar;
 mod tabbar;
 mod term;
+mod title;
 mod theme;
 mod tmux;
 mod toolbelt;
@@ -230,21 +231,50 @@ impl Pane {
         }
     }
 
-    /// The pane's badge: the format the program set, else the profile's,
-    /// with its variables filled in. `None` when there is nothing to show.
-    fn badge(&self, profile: &Config) -> Option<String> {
-        let format = self.term.badge.as_deref().unwrap_or(&profile.badge);
-        if format.trim().is_empty() {
-            return None;
+    /// The title the program set (without this Mac's name, if the
+    /// profile asks), else the program's name.
+    fn program_title(&self, profile: &Config) -> String {
+        if self.term.title.is_empty() {
+            return self.fallback_title.clone();
         }
-        let text = badge::expand(format, |name| match name {
-            "session.name" => Some(self.title().to_string()),
-            "session.path" => {
-                let cwd = self.term.cwd.clone().map(PathBuf::from).or_else(|| self.os_cwd())?;
-                Some(cwd.display().to_string())
+        if !profile.title_hide_local_host {
+            return self.term.title.clone();
+        }
+        let title = title::without_local_host(&self.term.title);
+        if title.is_empty() { self.fallback_title.clone() } else { title }
+    }
+
+    /// The title shown on its tab and the window: the profile's format,
+    /// filled in, else the program's title.
+    fn display_title(&self, profile: &Config) -> String {
+        if profile.title_format.trim().is_empty() {
+            return self.program_title(profile);
+        }
+        let text = badge::expand(&profile.title_format, |name| self.variable(profile, name));
+        // A variable with nothing in it leaves no gap.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() { self.program_title(profile) } else { text }
+    }
+
+    /// A variable for titles and badges: `session.name`, `user.NAME`...
+    fn variable(&self, profile: &Config, name: &str) -> Option<String> {
+        let cwd = || self.term.cwd.clone().map(PathBuf::from).or_else(|| self.os_cwd());
+        let home = || std::env::var_os("HOME").map(PathBuf::from);
+        match name {
+            "session.name" => Some(self.program_title(profile)),
+            "session.path" => Some(cwd()?.display().to_string()),
+            "session.directory" => Some(statusbar::short_path(&cwd()?, home().as_deref())),
+            "session.dirName" => {
+                let cwd = cwd()?;
+                if home().is_some_and(|home| home == cwd) {
+                    return Some("~".into());
+                }
+                Some(cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into_owned()))
             }
             "session.hostname" => self.term.host.clone().or_else(statusbar::host_name),
-            "session.username" => std::env::var("USER").ok(),
+            // Empty on this Mac, so a format can name the host only when away.
+            "session.remoteHostname" => self.term.host.clone().filter(|host| !title::is_local(host)),
+            "session.username" => self.term.user.clone().or_else(|| std::env::var("USER").ok()),
             "session.jobName" => match &self.io {
                 Io::Pty(pty) => pty.foreground(),
                 Io::Tmux { .. } => None,
@@ -253,7 +283,17 @@ impl Pane {
             "session.rows" => Some(self.term.rows.to_string()),
             "session.profileName" | "profile.name" => Some(profile.name.clone()),
             _ => self.term.user_vars.get(name.strip_prefix("user.")?).cloned(),
-        });
+        }
+    }
+
+    /// The pane's badge: the format the program set, else the profile's,
+    /// with its variables filled in. `None` when there is nothing to show.
+    fn badge(&self, profile: &Config) -> Option<String> {
+        let format = self.term.badge.as_deref().unwrap_or(&profile.badge);
+        if format.trim().is_empty() {
+            return None;
+        }
+        let text = badge::expand(format, |name| self.variable(profile, name));
         (!text.is_empty()).then_some(text)
     }
 }
@@ -1390,9 +1430,11 @@ impl State {
         Some(pane.shown().selection_text(sel.start, sel.end))
     }
 
-    fn clips_geometry(&self) -> Option<clips::Geometry> {
+    fn clips_geometry(&mut self) -> Option<clips::Geometry> {
         let (w, h) = (self.config.width as f32, self.config.height as f32);
-        self.clips.as_ref().map(|panel| clips::Geometry::new(w, h, panel, self.gpu.scale))
+        let gpu = &mut self.gpu;
+        let scale = gpu.scale;
+        self.clips.as_ref().map(|panel| clips::Geometry::new(w, h, panel, scale, &mut |t| gpu.ui_text_width(t)))
     }
 
     /// Do what the panel asked: paste here, or pass it to the application.
@@ -2635,8 +2677,9 @@ impl State {
     }
 
     fn sync_title(&mut self) {
-        let title = match self.focused_pane() {
-            Some(p) => p.title().to_string(),
+        let pane = self.tabs.get(self.active).and_then(|tab| tab.panes.iter().find(|p| p.id == tab.focus));
+        let title = match pane {
+            Some(p) => p.display_title(self.profiles.get(p.profile)),
             None => return,
         };
         if title != self.shown_title {
@@ -2761,7 +2804,7 @@ impl State {
                             Some(0) | None => "finished".to_string(),
                             Some(code) => format!("failed (exit {code})"),
                         };
-                        let title = if pane.term.title.is_empty() { &pane.fallback_title } else { &pane.term.title };
+                        let title = pane.display_title(self.profiles.get(pane.profile));
                         notes.push(format!("Command {how} after {}s in {title}", took.as_secs()));
                     }
                 }
@@ -4123,11 +4166,17 @@ impl State {
         }
 
         if let Some(geo) = geometry {
+            let titles: Vec<String> = self
+                .tabs
+                .iter()
+                .map(|tab| tab.panes.iter().find(|p| p.id == tab.focus).map_or_else(String::new, |p| p.display_title(self.profiles.get(p.profile))))
+                .collect();
             let infos: Vec<tabbar::TabInfo> = self
                 .tabs
                 .iter()
-                .map(|tab| tabbar::TabInfo {
-                    title: tab.panes.iter().find(|p| p.id == tab.focus).map_or("", |p| p.title()),
+                .zip(&titles)
+                .map(|(tab, title)| tabbar::TabInfo {
+                    title,
                     activity: tab.activity,
                     bell: tab.bell,
                 })
@@ -4169,7 +4218,8 @@ impl State {
         }
 
         if let Some(panel) = &self.clips {
-            let geo = clips::Geometry::new(width as f32, height as f32, panel, gpu.scale);
+            let scale = gpu.scale;
+            let geo = clips::Geometry::new(width as f32, height as f32, panel, scale, &mut |t| gpu.ui_text_width(t));
             let full = Rect { x: 0.0, y: 0.0, w: width as f32, h: height as f32 };
             gpu.rect(&mut insts, full, theme::rgba(colors.bg, 0.35));
             clips::draw(gpu, &mut insts, &geo, panel, self.blink_on && self.focused);
@@ -4446,9 +4496,9 @@ impl State {
                     let term = &pane.term;
                     let focus = if pane.id == tab.focus { "*" } else { " " };
                     eprintln!(
-                        "  {focus}pane {} {}x{} at ({:.0},{:.0}) {:.0}x{:.0} tmux {:?} title {:?} badge {:?}",
+                        "  {focus}pane {} {}x{} at ({:.0},{:.0}) {:.0}x{:.0} tmux {:?} title {:?} shown {:?} badge {:?}",
                         pane.id, term.cols, term.rows, pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h,
-                        pane.tmux_pane(), pane.title(), pane.badge(self.profiles.get(pane.profile))
+                        pane.tmux_pane(), pane.title(), pane.display_title(self.profiles.get(pane.profile)), pane.badge(self.profiles.get(pane.profile))
                     );
                     for row in 0..term.rows as i64 {
                         let text = term.line_text_at(term.total_pushed + row).map(|l| l.0).unwrap_or_default();
@@ -5444,7 +5494,7 @@ impl App {
                     }
                     let place = if i == index { format!("tab {}", t + 1) } else { format!("window {} tab {}", state.serial, t + 1) };
                     note.push(place);
-                    out.push((pane.title().to_string(), note.join(" \u{b7} "), format!("pane:{}", api::pane_id(state.serial, pane.id))));
+                    out.push((pane.display_title(self.store.get(pane.profile)), note.join(" \u{b7} "), format!("pane:{}", api::pane_id(state.serial, pane.id))));
                 }
             }
         }

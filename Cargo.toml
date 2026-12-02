@@ -22,7 +22,7 @@ anyhow = "1"
 plist = "1"
 egui = "0.31"
 egui-wgpu = "0.31"
-egui-winit = { version = "0.31", default-features = false }
+egui-winit = { version = "0.31", default-features = false, features = ["clipboard"] }
 raw-window-handle = "0.6"
 regex = "1.13.2"
 serde_json = { version = "1", features = ["preserve_order"] }
