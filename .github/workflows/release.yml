@@ -1,0 +1,79 @@
+# Builds Zero for macOS (one universal app for Apple silicon and Intel),
+# packages it as a disk image and publishes it as a GitHub release.
+#
+#   Release:  bump `version` in Cargo.toml, commit, then
+#             git tag v0.2.0 && git push origin v0.2.0
+#   Try it:   Actions → Release → Run workflow. That builds the disk image
+#             and keeps it as a workflow artifact, without making a release.
+#
+# A tag with a hyphen (v0.2.0-beta.1) is published as a pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ "$tag" != "$version" && "$tag" != "$version"-* ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Package
+        run: scripts/package.sh universal
+
+      - name: Checksums
+        run: |
+          cd dist
+          shasum -a 256 *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Keep the disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-macos-universal
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--title "Zero $GITHUB_REF_NAME" --generate-notes --verify-tag)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/SHA256SUMS.txt "${flags[@]}"

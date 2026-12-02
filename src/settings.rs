@@ -28,6 +28,7 @@ enum Tab {
     Terminal,
     Triggers,
     Snippets,
+    Ai,
     Keys,
 }
 
@@ -40,10 +41,25 @@ const TABS: &[(Tab, &str)] = &[
     (Tab::Terminal, "Terminal"),
     (Tab::Triggers, "Triggers"),
     (Tab::Snippets, "Snippets"),
+    (Tab::Ai, "AI"),
     (Tab::Keys, "Keys"),
 ];
 
-pub struct SettingsWindow {
+/// What an [`EguiWindow`] shows.
+pub trait Form {
+    fn show(&mut self, ctx: &egui::Context);
+}
+
+impl Form for SettingsUi {
+    fn show(&mut self, ctx: &egui::Context) {
+        SettingsUi::show(self, ctx);
+    }
+}
+
+pub type SettingsWindow = EguiWindow<SettingsUi>;
+
+/// A window of egui UI on its own wgpu surface: the settings, an AI chat.
+pub struct EguiWindow<U> {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -55,7 +71,7 @@ pub struct SettingsWindow {
     mods: ModifiersState,
     /// When egui next wants a frame (animations, tooltips).
     pub repaint_at: Option<Instant>,
-    pub ui: SettingsUi,
+    pub ui: U,
 }
 
 /// The settings form itself, independent of any window.
@@ -76,6 +92,14 @@ pub struct SettingsUi {
     /// The saved snippets, as edited here, and the one being edited.
     pub snippets: Vec<crate::clips::Snippet>,
     snippet: usize,
+    /// Ask AI: an API key being typed (saved to the Keychain, never to the
+    /// config), what became of the last save, and whether the provider
+    /// shown has a key in the Keychain.
+    ai_key: String,
+    ai_note: String,
+    ai_has_key: Option<(crate::ai::Provider, bool)>,
+    /// The name to save the current model under.
+    ai_saved_name: String,
 }
 
 fn style(ctx: &egui::Context) {
@@ -86,19 +110,22 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-impl SettingsWindow {
+impl<U: Form> EguiWindow<U> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         event_loop: &ActiveEventLoop,
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
-        store: &Store,
-    ) -> Result<SettingsWindow> {
+        title: &str,
+        size: (f64, f64),
+        ui: U,
+    ) -> Result<EguiWindow<U>> {
         let attrs = Window::default_attributes()
-            .with_title("Zero Settings")
-            .with_inner_size(LogicalSize::new(760.0, 600.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 360.0));
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_min_inner_size(LogicalSize::new(size.0 * 0.7, size.1 * 0.6));
         let window = Arc::new(event_loop.create_window(attrs)?);
         let surface = instance.create_surface(window.clone())?;
         let caps = surface.get_capabilities(adapter);
@@ -129,7 +156,7 @@ impl SettingsWindow {
             egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &window, Some(scale), None, None);
         let renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
-        Ok(SettingsWindow {
+        Ok(EguiWindow {
             window,
             surface,
             surface_config,
@@ -140,7 +167,7 @@ impl SettingsWindow {
             renderer,
             mods: ModifiersState::empty(),
             repaint_at: None,
-            ui: SettingsUi::new(store),
+            ui,
         })
     }
 
@@ -252,6 +279,10 @@ impl SettingsUi {
             arrangements: Vec::new(),
             snippets: Vec::new(),
             snippet: 0,
+            ai_key: String::new(),
+            ai_note: String::new(),
+            ai_has_key: None,
+            ai_saved_name: String::new(),
         }
     }
 
@@ -287,7 +318,7 @@ impl SettingsUi {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (tab, label) in TABS {
-                    ui.selectable_value(&mut self.tab, *tab, egui::RichText::new(*label).size(15.0));
+                    ui.selectable_value(&mut self.tab, *tab, egui::RichText::new(*label).size(14.0));
                 }
                 // Which profile the other tabs are editing.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -310,7 +341,7 @@ impl SettingsUi {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.weak("Changes apply immediately and are saved to ~/.config/zero/config");
+                ui.weak("Changes apply immediately and are saved to ~/.config/zero/config.json");
                 if !self.status.is_empty() {
                     ui.separator();
                     ui.label(&self.status);
@@ -319,7 +350,12 @@ impl SettingsUi {
             ui.add_space(4.0);
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            // Diagnostic: ZERO_SNAPSHOT_SCROLL=<points> renders further down.
+            if let Some(offset) = std::env::var("ZERO_SNAPSHOT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                area = area.vertical_scroll_offset(offset);
+            }
+            area.show(ui, |ui| {
                 ui.add_space(8.0);
                 match self.tab {
                     Tab::Profiles => self.profiles(ui),
@@ -330,6 +366,7 @@ impl SettingsUi {
                     Tab::Terminal => self.terminal(ui),
                     Tab::Triggers => self.triggers(ui),
                     Tab::Snippets => self.snippets(ui),
+                    Tab::Ai => self.ai_tab(ui),
                     Tab::Keys => self.keys(ui),
                 }
                 ui.add_space(12.0);
@@ -853,6 +890,191 @@ impl SettingsUi {
         });
     }
 
+    fn ai_tab(&mut self, ui: &mut egui::Ui) {
+        use crate::ai::{Permission, Provider, CAPABILITIES};
+        let c = &mut self.config;
+        section(ui, "Consent");
+        grid(ui, "ai_consent", |ui| {
+            ui.label("Generative AI");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut c.ai_enabled, "Enable generative AI features");
+                ui.weak("Off, nothing is ever sent anywhere. On, Zero sends only what each feature below says, to the provider you choose.");
+            });
+            ui.end_row();
+        });
+
+        section(ui, "Model");
+        let (ai_key, ai_note, ai_has_key) = (&mut self.ai_key, &mut self.ai_note, &mut self.ai_has_key);
+        let saved_name = &mut self.ai_saved_name;
+        grid(ui, "ai", |ui| {
+            use crate::ai::{Format, Provider, Share, PROVIDERS};
+            ui.label("Provider");
+            egui::ComboBox::from_id_salt("ai_provider").selected_text(c.ai_provider.label()).show_ui(ui, |ui| {
+                for provider in PROVIDERS {
+                    ui.selectable_value(&mut c.ai_provider, *provider, provider.label());
+                }
+            });
+            ui.end_row();
+            let provider = c.ai_provider;
+            if provider == Provider::Off {
+                return;
+            }
+            ui.label("Model");
+            let hint = if provider == Provider::Custom { "e.g. llama3.1".to_string() } else { provider.default_model().to_string() };
+            ui.add(egui::TextEdit::singleline(&mut c.ai_model).hint_text(hint).desired_width(260.0));
+            ui.end_row();
+
+            ui.label("Endpoint");
+            ui.vertical(|ui| {
+                let hint = match provider {
+                    Provider::Claude => "https://api.anthropic.com/v1/messages",
+                    Provider::OpenAi => "https://api.openai.com/v1/chat/completions",
+                    Provider::Gemini => "Google's address for the model",
+                    _ => "http://localhost:11434/v1/chat/completions",
+                };
+                ui.add(egui::TextEdit::singleline(&mut c.ai_endpoint).hint_text(hint).desired_width(420.0));
+                if provider != Provider::Custom {
+                    ui.weak("Leave empty for the provider's own address; set it to go through a proxy.");
+                }
+            });
+            ui.end_row();
+
+            if provider == Provider::Custom {
+                ui.label("Request format");
+                egui::ComboBox::from_id_salt("ai_format")
+                    .selected_text(if c.ai_format == Format::OpenAi { "OpenAI chat completions" } else { "Anthropic messages" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.ai_format, Format::OpenAi, "OpenAI chat completions");
+                        ui.selectable_value(&mut c.ai_format, Format::Anthropic, "Anthropic messages");
+                    });
+                ui.end_row();
+            }
+
+            ui.label("API key");
+            ui.vertical(|ui| {
+                if ai_has_key.is_none_or(|(shown, _)| shown != provider) {
+                    *ai_has_key = Some((provider, crate::ai::keys::stored(provider).is_some()));
+                }
+                let saved = ai_has_key.is_some_and(|(_, has)| has);
+                let env = provider.env_key().filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()));
+                let state = match (saved, env) {
+                    (true, _) => "A key is saved in the Keychain.".to_string(),
+                    (false, Some(name)) => format!("Using ${name} from the environment Zero started in."),
+                    (false, None) if provider == Provider::Custom => "None (not every endpoint needs one).".to_string(),
+                    (false, None) => "None yet.".to_string(),
+                };
+                ui.label(state);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(ai_key).password(true).hint_text("Paste a key").desired_width(260.0));
+                    if ui.add_enabled(!ai_key.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                        *ai_note = match crate::ai::keys::set(provider, ai_key) {
+                            Ok(()) => "Saved in the Keychain.".to_string(),
+                            Err(e) => e,
+                        };
+                        crate::passwords::wipe(unsafe { ai_key.as_bytes_mut() });
+                        ai_key.clear();
+                        *ai_has_key = None;
+                    }
+                    if ui.add_enabled(saved, egui::Button::new("Remove")).clicked() {
+                        *ai_note = match crate::ai::keys::delete(provider) {
+                            Ok(()) => "Removed from the Keychain.".to_string(),
+                            Err(e) => e,
+                        };
+                        *ai_has_key = None;
+                    }
+                });
+                if !ai_note.is_empty() {
+                    ui.weak(ai_note.as_str());
+                }
+                ui.weak("Keys are kept in the macOS Keychain, never in the config file.");
+            });
+            ui.end_row();
+
+            ui.label("Saved models");
+            ui.vertical(|ui| {
+                saved_models(ui, c, saved_name);
+            });
+            ui.end_row();
+
+            ui.label("Timeout");
+            ui.add(egui::DragValue::new(&mut c.ai_timeout).range(5..=3600).suffix(" seconds"));
+            ui.end_row();
+
+            ui.label("Send along");
+            ui.vertical(|ui| {
+                egui::ComboBox::from_id_salt("ai_share").selected_text(c.ai_share.label()).show_ui(ui, |ui| {
+                    for share in [Share::Nothing, Share::Directory, Share::Screen] {
+                        ui.selectable_value(&mut c.ai_share, share, share.label());
+                    }
+                });
+                ui.weak("Requests go from Zero straight to the provider. Suggested commands are typed at the prompt, never run.");
+            });
+            ui.end_row();
+        });
+
+
+        section(ui, "Features");
+        grid(ui, "ai_features", |ui| {
+            ui.label("Ask AI");
+            ui.weak("\u{2318}Y: describe what to do; the suggested command is typed at the prompt, not run.");
+            ui.end_row();
+
+            ui.label("Suggestions");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut c.ai_suggest, "Suggest the rest of the command line as I type (\u{2192} accepts)");
+                ui.weak("When on, what you type at a shell prompt is sent to the provider after a short pause. Never at a password prompt, nor for lines starting with a space.");
+            });
+            ui.end_row();
+
+            ui.label("Chat");
+            ui.weak("\u{2318}\u{21e7}Y opens a chat about the focused session. Its tools act only as the permissions below allow.");
+            ui.end_row();
+
+            ui.label("Safety");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut c.ai_check_safety, "Use AI to check the safety of commands before a chat runs them");
+                ui.weak("A command judged unsafe always asks first, whatever its permission.");
+            });
+            ui.end_row();
+        });
+
+        section(ui, "Chat permissions");
+        ui.weak("The default permissions for new chats; a chat can be allowed more as it goes.");
+        grid(ui, "ai_permissions", |ui| {
+            for capability in CAPABILITIES {
+                ui.label(capability.label()).on_hover_text(capability.explain());
+                let slot = &mut c.ai_allow[capability.index()];
+                egui::ComboBox::from_id_salt(("ai_allow", capability.key())).selected_text(slot.label()).width(170.0).show_ui(ui, |ui| {
+                    for permission in [Permission::Ask, Permission::Allow, Permission::Never] {
+                        ui.selectable_value(slot, permission, permission.label());
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+        section(ui, "Prompts");
+        ui.weak(r"Variables: \(shell), \(uname), \(cwd), \(ai.prompt) (what you asked), \(line) (the command line typed). Empty uses the built-in prompt.");
+        for (label, text, default) in [
+            ("Ask AI (\u{2318}Y)", &mut c.ai_prompt_command, crate::ai::DEFAULT_COMMAND_PROMPT),
+            ("Suggestions while typing", &mut c.ai_prompt_suggest, crate::ai::DEFAULT_SUGGEST_PROMPT),
+            ("Chat (its system prompt)", &mut c.ai_prompt_chat, crate::ai::DEFAULT_CHAT_PROMPT),
+        ] {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.strong(label);
+                if ui.add_enabled(!text.is_empty(), egui::Button::new("Use built-in")).clicked() {
+                    text.clear();
+                }
+                if ui.add_enabled(text.is_empty(), egui::Button::new("Edit a copy")).clicked() {
+                    *text = default.to_string();
+                }
+            });
+            ui.add(egui::TextEdit::multiline(text).hint_text(default).desired_rows(4).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+        }
+        let _ = Provider::Off;
+    }
+
     fn terminal(&mut self, ui: &mut egui::Ui) {
         let c = &mut self.config;
         section(ui, "Scrollback");
@@ -1206,6 +1428,46 @@ impl SettingsUi {
     }
 }
 
+/// The saved models: switch to one, delete one, or save the current one.
+fn saved_models(ui: &mut egui::Ui, c: &mut Config, name: &mut String) {
+    let mut chosen = None;
+    let mut removed = None;
+    for (i, saved) in c.ai_saved.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let current = saved.provider == c.ai_provider && saved.model == c.ai_model && saved.endpoint == c.ai_endpoint;
+            if ui.selectable_label(current, &saved.name).on_hover_text(format!("{} \u{b7} {}", saved.provider.label(), if saved.model.is_empty() { "default model" } else { &saved.model })).clicked() {
+                chosen = Some(i);
+            }
+            if ui.small_button("\u{2715}").on_hover_text("Delete").clicked() {
+                removed = Some(i);
+            }
+        });
+    }
+    if let Some(i) = chosen {
+        let saved = c.ai_saved[i].clone();
+        (c.ai_provider, c.ai_model, c.ai_endpoint, c.ai_format) = (saved.provider, saved.model, saved.endpoint, saved.format);
+    }
+    if let Some(i) = removed {
+        c.ai_saved.remove(i);
+    }
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(160.0));
+        let clean = name.trim().to_string();
+        if ui.add_enabled(!clean.is_empty() && c.ai_saved.len() < 50, egui::Button::new("Save current")).clicked() {
+            c.ai_saved.retain(|s| s.name != clean);
+            c.ai_saved.push(crate::ai::Saved {
+                name: clean,
+                provider: c.ai_provider,
+                model: c.ai_model.clone(),
+                endpoint: c.ai_endpoint.clone(),
+                format: c.ai_format,
+            });
+            name.clear();
+        }
+    });
+    ui.weak("Keys stay per provider, in the Keychain.");
+}
+
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
     ui.label(egui::RichText::new(title).strong().size(15.0));
@@ -1230,12 +1492,6 @@ fn optional_color(ui: &mut egui::Ui, value: &mut Option<Rgb>, fallback: Rgb) {
 /// Render one settings tab to a PNG without opening a window, so the UI can
 /// be checked headlessly: `zero --snapshot-settings out.png [tab]`.
 pub fn snapshot(out: &str, tab: Option<&str>, store: &Store) -> Result<()> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .ok_or_else(|| anyhow!("no GPU adapter available"))?;
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))?;
-
     let mut ui = SettingsUi::new(store);
     // (Made-up snippets, to show that tab with something in it.)
     ui.snippets = vec![
@@ -1250,7 +1506,17 @@ pub fn snapshot(out: &str, tab: Option<&str>, store: &Store) -> Result<()> {
             .ok_or_else(|| anyhow!("unknown settings tab {name:?}"))?;
     }
 
-    let (points, scale) = (egui::vec2(760.0, 600.0), 2.0);
+    render_form(out, &mut ui, egui::vec2(760.0, 600.0))
+}
+
+/// Render a form to a PNG without opening a window, at this size in points.
+pub fn render_form<U: Form>(out: &str, ui: &mut U, points: egui::Vec2) -> Result<()> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .ok_or_else(|| anyhow!("no GPU adapter available"))?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))?;
+    let scale = 2.0;
     let (width, height) = ((points.x * scale) as u32, (points.y * scale) as u32);
     let ctx = egui::Context::default();
     style(&ctx);

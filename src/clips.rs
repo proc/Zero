@@ -197,6 +197,12 @@ pub enum Mode {
     /// Open Quickly: every pane in every window, then profiles and
     /// arrangements. Tab does not lead here or away either.
     Quick,
+    /// Writing a note on the selected text: only the field shows.
+    Annotate,
+    /// The command for a coprocess: only the field shows.
+    Coprocess,
+    /// Ask AI: what to do next, then the command suggested.
+    Ai,
 }
 
 /// What the panel asks for.
@@ -212,6 +218,12 @@ pub enum Request {
     Type(String),
     /// Open Quickly: go to this place (see `Panel::places`).
     Go(String),
+    /// Put this note on the text being annotated (empty: remove it).
+    Annotate(String),
+    /// Start this coprocess on the session.
+    Coprocess(String),
+    /// Ask AI for a command that does this.
+    AskAi(String),
 }
 
 /// The panel, while it is open.
@@ -238,6 +250,11 @@ pub struct Panel {
     /// Cmd+Backspace was pressed once on this snippet.
     pub deleting: bool,
     pub note: &'static str,
+    /// Ask AI: waiting for an answer; the command suggested and why; and
+    /// what was asked for it, so that changing the question asks again.
+    pub busy: bool,
+    pub answer: Option<(String, String)>,
+    pub asked: String,
 }
 
 /// One line for a list: line breaks shown, not followed.
@@ -281,6 +298,9 @@ impl Panel {
             selection: selection.filter(|s| !s.trim().is_empty() && s.len() <= MAX_TEXT),
             deleting: false,
             note: "",
+            busy: false,
+            answer: None,
+            asked: String::new(),
         }
     }
 
@@ -313,6 +333,7 @@ impl Panel {
                 .filter(|(text, _, _)| keep(text))
                 .map(|(text, note, insert)| (text.clone(), note.clone(), insert.as_str()))
                 .collect(),
+            Mode::Annotate | Mode::Coprocess | Mode::Ai => Vec::new(),
             Mode::Quick => {
                 // Every word typed must be in the name or the note; places
                 // whose name has the whole filter come first.
@@ -346,7 +367,10 @@ impl Panel {
     pub fn push(&mut self, text: &str) {
         self.touched();
         let clean = text.chars().filter(|c| !c.is_control());
-        if self.naming.is_some() {
+        if matches!(self.mode, Mode::Annotate | Mode::Coprocess | Mode::Ai) {
+            self.title.extend(clean);
+            self.title = self.title.chars().take(crate::term::MAX_NOTE_TEXT).collect();
+        } else if self.naming.is_some() {
             self.title.extend(clean.filter(|c| *c != '[' && *c != ']'));
             self.title = self.title.chars().take(MAX_TITLE).collect();
         } else {
@@ -376,13 +400,16 @@ impl Panel {
 
     /// Tab: the other list.
     pub fn switch(&mut self) {
-        if self.naming.is_some() || matches!(self.mode, Mode::Complete | Mode::Quick) {
+        if self.naming.is_some() || matches!(self.mode, Mode::Complete | Mode::Quick | Mode::Annotate | Mode::Coprocess | Mode::Ai) {
             return;
         }
         self.touched();
         self.mode = match self.mode {
             Mode::Complete => Mode::Complete,
             Mode::Quick => Mode::Quick,
+            Mode::Annotate => Mode::Annotate,
+            Mode::Coprocess => Mode::Coprocess,
+            Mode::Ai => Mode::Ai,
             Mode::History => Mode::Snippets,
             Mode::Snippets => Mode::Commands,
             Mode::Commands => Mode::History,
@@ -399,7 +426,7 @@ impl Panel {
         let text = match self.mode {
             Mode::History | Mode::Commands => self.chosen().map(|(_, text)| text),
             Mode::Snippets => self.selection.clone(),
-            Mode::Complete | Mode::Quick => None,
+            Mode::Complete | Mode::Quick | Mode::Annotate | Mode::Coprocess | Mode::Ai => None,
         };
         match text {
             Some(text) => {
@@ -414,12 +441,15 @@ impl Panel {
     /// Whether the title being typed is one already in use.
     pub fn replaces(&self) -> bool {
         let title = clean_title(&self.title);
-        self.naming.is_some() && self.snippets.iter().any(|s| s.title == title)
+        self.naming.is_some() && !matches!(self.mode, Mode::Annotate | Mode::Coprocess | Mode::Ai) && self.snippets.iter().any(|s| s.title == title)
     }
 
     /// Esc. Returns whether the panel should close.
     pub fn cancel(&mut self) -> bool {
         self.touched();
+        if matches!(self.mode, Mode::Annotate | Mode::Coprocess | Mode::Ai) {
+            return true;
+        }
         if self.naming.take().is_some() {
             return false;
         }
@@ -434,6 +464,25 @@ impl Panel {
     /// Return.
     pub fn accept(&mut self) -> Option<Request> {
         self.touched();
+        if self.mode == Mode::Annotate {
+            return Some(Request::Annotate(crate::term::clean_note(&self.title)));
+        }
+        if self.mode == Mode::Ai {
+            let asked = self.title.trim();
+            if self.busy || asked.is_empty() {
+                return None;
+            }
+            // The answer to what is in the field is typed (not run); a
+            // changed question is asked again.
+            return Some(match &self.answer {
+                Some((command, _)) if self.asked == asked => Request::Type(command.clone()),
+                _ => Request::AskAi(asked.to_string()),
+            });
+        }
+        if self.mode == Mode::Coprocess {
+            let command = self.title.trim();
+            return (!command.is_empty()).then(|| Request::Coprocess(command.to_string()));
+        }
         if let Some(text) = &self.naming {
             let title = clean_title(&self.title);
             if title.is_empty() {
@@ -462,7 +511,7 @@ impl Panel {
         match self.mode {
             Mode::History => Some(Request::Forget(text)),
             Mode::Commands => Some(Request::ForgetCommand(text)),
-            Mode::Complete | Mode::Quick => None,
+            Mode::Complete | Mode::Quick | Mode::Annotate | Mode::Coprocess | Mode::Ai => None,
             Mode::Snippets if self.deleting => {
                 self.deleting = false;
                 Some(Request::DeleteSnippet(title))
@@ -488,6 +537,13 @@ impl Panel {
             return self.note;
         }
         match (self.naming.is_some(), self.mode, self.deleting) {
+            (_, Mode::Annotate, _) => "\u{21a9} Save Note (empty removes it)    esc Cancel",
+            (_, Mode::Ai, _) if self.busy => "esc Cancel",
+            (_, Mode::Ai, _) if self.answer.is_some() && self.asked == self.title.trim() => {
+                "\u{21a9} Type It at the Prompt (Not Run)    edit to Ask Again    esc Cancel"
+            }
+            (_, Mode::Ai, _) => "\u{21a9} Ask    esc Cancel",
+            (_, Mode::Coprocess, _) => "\u{21a9} Start    esc Cancel    \u{2325}\u{2318}R again stops it",
             (true, _, _) => "\u{21a9} Save Snippet    esc Back",
             (_, Mode::Snippets, true) => "\u{2318}\u{232b} again deletes this snippet for good",
             (_, Mode::History, _) => "\u{21a9} Paste    \u{2318}S Save as Snippet    \u{2318}\u{232b} Forget    \u{21e5} Snippets",
@@ -517,7 +573,11 @@ impl Geometry {
         let field = (40.0 * scale).round();
         let w = (620.0 * scale).round().min(width - 24.0 * scale).max(1.0);
         let room = ((height * 0.8 - header - field - footer) / row_h).floor().max(1.0) as usize;
-        let rows = if panel.naming.is_some() { 1 } else { panel.rows().len().max(1) };
+        let rows = match (&panel.answer, panel.mode) {
+            (Some(_), Mode::Ai) => 2,
+            _ if panel.naming.is_some() => 1,
+            _ => panel.rows().len().max(1),
+        };
         let count = rows.min(room);
         let h = header + field + count as f32 * row_h + footer;
         let rect = Rect { x: ((width - w) / 2.0).round(), y: (height * 0.14).round(), w, h };
@@ -539,6 +599,10 @@ impl Geometry {
 
     /// The row under a point.
     pub fn hit(&self, x: f32, y: f32, panel: &Panel) -> Option<usize> {
+        if panel.mode == Mode::Ai {
+            // The suggested command.
+            return (panel.answer.is_some() && self.row(0).contains(x, y)).then_some(0);
+        }
         if panel.naming.is_some() {
             return None;
         }
@@ -561,6 +625,9 @@ pub fn draw(gpu: &mut Gpu, out: &mut Vec<Inst>, geo: &Geometry, panel: &Panel, c
     gpu.rect(out, rect.grow(line), theme::rgba(t.divider(), 1.0));
     gpu.rect(out, rect, theme::rgba(bg, 1.0));
     let title = match (naming, panel.mode) {
+        (_, Mode::Annotate) => "Annotate",
+        (_, Mode::Coprocess) => "Run Coprocess",
+        (_, Mode::Ai) => "Ask AI",
         (true, _) => "New Snippet",
         (_, Mode::History) => "Paste History",
         (_, Mode::Commands) => "Command History",
@@ -577,7 +644,13 @@ pub fn draw(gpu: &mut Gpu, out: &mut Vec<Inst>, geo: &Geometry, panel: &Panel, c
     gpu.rect(out, field, theme::rgba(t.bg, 1.0));
     let inset = (8.0 * s).round();
     let center = field.y + field.h / 2.0;
-    let (typed, hint) = if naming { (&panel.title, "Title") } else { (&panel.filter, "Type to filter") };
+    let (typed, hint) = match (naming, panel.mode) {
+        (_, Mode::Annotate) => (&panel.title, "Note"),
+        (_, Mode::Coprocess) => (&panel.title, "Command"),
+        (_, Mode::Ai) => (&panel.title, "Describe what you want to do next"),
+        (true, _) => (&panel.title, "Title"),
+        _ => (&panel.filter, "Type to filter"),
+    };
     let note = if panel.replaces() { "replaces" } else { "" };
     let note_w = gpu.ui_text_width(note);
     gpu.ui_text(out, note, field.x + field.w - inset - note_w, center, note_w + 1.0, dim);
@@ -594,7 +667,14 @@ pub fn draw(gpu: &mut Gpu, out: &mut Vec<Inst>, geo: &Geometry, panel: &Panel, c
     }
 
     let rows = panel.rows();
-    if let Some(text) = &panel.naming {
+    if let (Mode::Ai, Some((command, why))) = (panel.mode, &panel.answer) {
+        // The command suggested, as it would be typed, and why.
+        let (first, second) = (geo.row(0), geo.row(1));
+        let fresh = panel.asked == panel.title.trim();
+        let shown = format!("$ {command}");
+        gpu.ui_text(out, &shown, first.x + pad, first.y + first.h / 2.0, first.w - 2.0 * pad, if fresh { fg } else { dim });
+        gpu.ui_text(out, why, second.x + pad, second.y + second.h / 2.0, second.w - 2.0 * pad, dim);
+    } else if let Some(text) = &panel.naming {
         // What is being saved.
         let r = geo.row(0);
         gpu.ui_text(out, &preview(text), r.x + pad, r.y + r.h / 2.0, r.w - 2.0 * pad, dim);
@@ -606,6 +686,7 @@ pub fn draw(gpu: &mut Gpu, out: &mut Vec<Inst>, geo: &Geometry, panel: &Panel, c
             (Mode::Commands, _) => "No commands yet. They are reported by shell integration.",
             (Mode::Complete, _) => "Nothing to suggest.",
             (Mode::Quick, _) => "Nothing open.",
+            (Mode::Annotate | Mode::Coprocess | Mode::Ai, _) => "",
             (Mode::Snippets, _) => "No snippets yet: \u{2318}S saves the selected text as one.",
         };
         gpu.ui_text(out, empty, r.x + pad, r.y + r.h / 2.0, r.w - 2.0 * pad, dim);

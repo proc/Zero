@@ -80,6 +80,12 @@ pub struct PaneView<'a> {
     pub replay: Option<(f32, &'a str)>,
     /// The pane is maximized, hiding this many others of its tab.
     pub maximized: Option<usize>,
+    /// Annotated text (first and last cell of each), and the note the
+    /// pointer is over.
+    pub notes: &'a [(Pos, Pos)],
+    pub note: Option<&'a str>,
+    /// A coprocess runs on this pane.
+    pub coprocess: bool,
 }
 
 const SHADER: &str = r#"
@@ -885,6 +891,12 @@ impl Gpu {
                 }
                 let w = if cell.flags & term::WIDE != 0 { 2.0 * cw } else { cw };
                 let linked = v.link.is_some_and(|l| (id, x) >= l.start && (id, x) <= l.end);
+                if v.notes.iter().any(|(a, b)| (id, x) >= *a && (id, x) <= *b) {
+                    // Annotated: a thick yellow line under the text.
+                    let h = (2.0 * line_px).max(2.0);
+                    let note = theme::rgba(theme.ansi[3], 0.9);
+                    self.rect(out, Rect { x: cx, y: y + ch - h, w, h }, note);
+                }
                 if cell.flags & term::UNDERLINE != 0 || linked {
                     let uy = (y + self.baseline + 2.0 * line_px).min(y + ch - line_px);
                     self.rect(out, Rect { x: cx, y: uy, w, h: line_px }, fg);
@@ -1042,6 +1054,21 @@ impl Gpu {
             }
         }
 
+        if v.coprocess {
+            // A tag in the top-right corner, left of a broadcast one.
+            let s = self.scale;
+            let color = theme::rgba(theme.ansi[5], 1.0);
+            let label = "COPROCESS";
+            let (pad, h) = ((8.0 * s).round(), (22.0 * s).round());
+            let w = self.ui_text_width(label) + 1.0;
+            let right = if v.broadcast { self.ui_text_width("BROADCAST") + 1.0 + 2.0 * pad + line_px * 4.0 } else { 0.0 };
+            if v.copy.is_none() && v.rect.w > w + right + 4.0 * pad && v.rect.h > 2.0 * h {
+                let tag = Rect { x: v.rect.x + v.rect.w - right - w - 2.0 * pad, y: v.rect.y, w: w + 2.0 * pad, h };
+                self.rect(out, tag, color);
+                self.ui_text(out, label, tag.x + pad, tag.y + h / 2.0, w, theme::rgba(theme.bg, 1.0));
+            }
+        }
+
         // Copy mode: its cursor, a block that does not blink, and a tag in
         // the pane's top-right corner.
         if let Some(((line, col), label)) = v.copy {
@@ -1076,16 +1103,21 @@ impl Gpu {
             }
         }
 
-        // Where the hovered link leads, in the pane's bottom-left corner.
-        if let Some(link) = v.link {
-            let s = self.scale;
-            let (pad, h) = ((8.0 * s).round(), (22.0 * s).round());
-            let room = v.rect.w - 2.0 * pad;
-            let label = match (link.line, link.column) {
+        // Where the hovered link leads, or the hovered note, in the pane's
+        // bottom-left corner.
+        let label = match (v.link, v.note) {
+            (Some(link), _) => Some(match (link.line, link.column) {
                 (0, _) => link.target.clone(),
                 (line, 0) => format!("{}:{line}", link.target),
                 (line, column) => format!("{}:{line}:{column}", link.target),
-            };
+            }),
+            (None, Some(note)) => Some(format!("\u{270e} {note}")),
+            (None, None) => None,
+        };
+        if let Some(label) = label {
+            let s = self.scale;
+            let (pad, h) = ((8.0 * s).round(), (22.0 * s).round());
+            let room = v.rect.w - 2.0 * pad;
             let w = (self.ui_text_width(&label) + 1.0).min(room);
             if room > 0.0 && v.rect.h > 2.0 * h {
                 let tag = Rect { x: v.rect.x, y: v.rect.y + v.rect.h - h, w: w + 2.0 * pad, h };
@@ -1292,6 +1324,31 @@ impl Gpu {
         self.rect(out, Rect { x: x0, y: under, w: shown, h: 2.0 * line }, fg);
         let caret_x = x0 + caret_cell.unwrap_or(cell) as f32 * cw;
         self.rect(out, Rect { x: caret_x, y, w: (2.0 * self.scale).round().max(1.0), h: ch }, theme::rgba(theme.cursor, 1.0));
+    }
+
+    /// An AI suggestion: the rest of the command line, faint, from the
+    /// cursor to the end of its row.
+    pub fn ghost(&mut self, out: &mut Vec<Inst>, rect: Rect, t: &Terminal, text: &str) {
+        use unicode_width::UnicodeWidthChar;
+        let theme = self.config.theme.clone();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let (ox, oy) = self.grid_origin(rect);
+        let y = oy + t.y as f32 * ch;
+        let color = theme::rgba(theme::mix(theme.bg, theme.fg, 0.45), 1.0);
+        let mut col = t.x;
+        for c in text.chars() {
+            let w = c.width().unwrap_or(0);
+            if w == 0 {
+                continue;
+            }
+            if col + w > t.cols {
+                break;
+            }
+            if c != ' ' {
+                self.glyph_quad(out, c, 0, ox + col as f32 * cw, y, color);
+            }
+            col += w;
+        }
     }
 
     /// Submit one frame.

@@ -154,6 +154,52 @@ impl Pty {
         let pid = None;
         process_name(pid.or(self.pid)?)
     }
+
+    /// The processes the shell has started, and theirs, by id and name:
+    /// at most `most`, nearest first.
+    pub fn jobs(&self, most: usize) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        let mut parents: Vec<u32> = self.pid.into_iter().collect();
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for parent in parents {
+                for child in child_pids(parent) {
+                    if out.len() < most {
+                        if let Some(name) = process_name(child) {
+                            out.push((child, name));
+                        }
+                    }
+                    next.push(child);
+                }
+            }
+            if next.is_empty() || out.len() >= most {
+                break;
+            }
+            parents = next;
+        }
+        out
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn child_pids(parent: u32) -> Vec<u32> {
+    use std::ffi::{c_int, c_void};
+    extern "C" {
+        fn proc_listchildpids(ppid: c_int, buffer: *mut c_void, size: c_int) -> c_int;
+    }
+    let mut buf = [0 as c_int; 256];
+    let size = std::mem::size_of_val(&buf) as c_int;
+    // Safety: the buffer is as big as we say. Depending on the macOS
+    // version the answer counts pids or bytes; either way the unused
+    // entries stay zero.
+    let n = unsafe { proc_listchildpids(parent as c_int, buf.as_mut_ptr().cast(), size) };
+    let n = (n.max(0) as usize).min(buf.len());
+    buf[..n].iter().filter(|pid| **pid > 0).map(|pid| *pid as u32).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn child_pids(_parent: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(target_os = "macos")]

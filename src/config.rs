@@ -1,14 +1,23 @@
 //! Settings: built-in defaults, then iTerm2's profiles (if iTerm2 is
-//! installed and `import_iterm2` is on), then `~/.config/zero/config`.
+//! installed and `import_iterm2` is on), then `~/.config/zero/config.json`.
 //!
-//! The config file is `key = value` lines; `#` starts a comment. The lines
-//! at the top describe the first profile and the settings every profile
-//! shares; each further profile is a `[profile Name]` section holding what it
-//! changes. The settings window (Cmd+,) writes this file, so every key it can
-//! hold is listed by [`Config::entries`].
+//! The config file is one JSON object: `default_profile` (a name),
+//! `shared` (the settings every profile shares, with the key bindings in
+//! `keys`) and `profiles`, a list of objects with a `name`, settings, `ansi`
+//! (the 16 colours) and `triggers`. The first profile is the base: a later
+//! one starts from it and changes what it lists. Each setting is a key of
+//! [`Config::entries`], read through [`Config::apply`], so the settings
+//! window (Cmd+,), which writes this file, and a hand-written file agree.
+//!
+//! Before it was JSON, the file was `~/.config/zero/config`, of `key = value`
+//! lines and `[profile Name]` sections. That form is still read when there
+//! is no JSON file yet (it is never written), and the next save writes JSON.
 
 use std::path::PathBuf;
 
+use serde_json::{Map, Value};
+
+use crate::ai;
 use crate::editor::Editor;
 use crate::keys;
 use crate::theme::{parse_hex, to_hex, Rgb, Theme};
@@ -164,6 +173,25 @@ pub struct Config {
     /// How long a closed pane or tab can be brought back, in seconds; 0
     /// closes at once.
     pub undo_close_seconds: usize,
+    /// Ask AI (see `ai`): who is asked, which model, at what address, in
+    /// which format (a custom endpoint), and what is sent along.
+    pub ai_provider: ai::Provider,
+    pub ai_model: String,
+    pub ai_endpoint: String,
+    pub ai_format: ai::Format,
+    pub ai_share: ai::Share,
+    /// Consent for anything to be sent, how long to wait, the prompts
+    /// (empty for the built-in ones), suggestions while typing, the safety
+    /// check, each chat capability's default permission, and saved models.
+    pub ai_enabled: bool,
+    pub ai_timeout: usize,
+    pub ai_prompt_command: String,
+    pub ai_prompt_suggest: String,
+    pub ai_prompt_chat: String,
+    pub ai_suggest: bool,
+    pub ai_check_safety: bool,
+    pub ai_allow: [ai::Permission; 8],
+    pub ai_saved: Vec<ai::Saved>,
 
     // Terminal
     /// Command to run; empty means the login shell.
@@ -253,6 +281,20 @@ impl Default for Config {
             save_command_history: true,
             instant_replay_mb: 4,
             undo_close_seconds: 5,
+            ai_provider: ai::Provider::Off,
+            ai_model: String::new(),
+            ai_endpoint: String::new(),
+            ai_format: ai::Format::OpenAi,
+            ai_share: ai::Share::Nothing,
+            ai_enabled: false,
+            ai_timeout: 120,
+            ai_prompt_command: String::new(),
+            ai_prompt_suggest: String::new(),
+            ai_prompt_chat: String::new(),
+            ai_suggest: false,
+            ai_check_safety: false,
+            ai_allow: [ai::Permission::Ask; 8],
+            ai_saved: Vec::new(),
             command: String::new(),
             working_dir: WorkingDir::Reuse,
             custom_dir: String::new(),
@@ -291,7 +333,16 @@ pub fn config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("ZERO_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    home().map(|h| h.join(".config/zero/config"))
+    home().map(|h| h.join(".config/zero/config.json"))
+}
+
+/// The `key = value` file Zero used before its config was JSON, read when
+/// there is no JSON file yet. It is never written to.
+fn legacy_path() -> Option<PathBuf> {
+    match std::env::var_os("ZERO_CONFIG") {
+        Some(_) => None,
+        None => home().map(|h| h.join(".config/zero/config")),
+    }
 }
 
 /// Settings shared by every profile rather than belonging to one.
@@ -318,8 +369,21 @@ pub fn is_shared(key: &str) -> bool {
         "save_command_history",
         "instant_replay_mb",
         "undo_close_seconds",
+        "ai_provider",
+        "ai_model",
+        "ai_endpoint",
+        "ai_format",
+        "ai_share",
+        "ai_enabled",
+        "ai_timeout",
+        "ai_prompt_command",
+        "ai_prompt_suggest",
+        "ai_prompt_chat",
+        "ai_suggest",
+        "ai_check_safety",
+        "ai_saved",
     ];
-    SHARED.contains(&key) || key.starts_with("key.")
+    SHARED.contains(&key) || key.starts_with("key.") || key.starts_with("ai_allow_") || key.starts_with("ai_saved.")
 }
 
 /// All profiles. There is always at least one.
@@ -336,9 +400,42 @@ impl Default for Store {
     }
 }
 
+/// What went wrong reading the config file, to tell the user.
+static PROBLEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn problem() -> Option<&'static str> {
+    PROBLEM.get().map(String::as_str)
+}
+
 pub fn load() -> Store {
-    let file = config_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    let mut store = Store::parse(&file, true);
+    let path = config_path();
+    let file = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    let mut store = match file {
+        Some(text) if looks_like_json(&text) => match Store::parse_json(&text, true) {
+            Ok(store) => store,
+            Err(e) => {
+                // Keep what was there: the next save would replace it.
+                let path = path.unwrap_or_default();
+                let mut kept = path.clone().into_os_string();
+                kept.push(".broken");
+                let saved = std::fs::copy(&path, &kept).is_ok();
+                let problem = format!(
+                    "{} is not valid JSON ({e}), so Zero started with its default settings{}",
+                    path.display(),
+                    if saved { format!(". A copy is in {}.", PathBuf::from(&kept).display()) } else { ".".to_string() }
+                );
+                eprintln!("zero: {problem}");
+                let _ = PROBLEM.set(problem);
+                Store::parse("", true)
+            }
+        },
+        // A file in the old `key = value` form (ZERO_CONFIG may name one).
+        Some(text) => Store::parse(&text, true),
+        None => {
+            let old = legacy_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            Store::parse(&old, true)
+        }
+    };
     if let Ok(font) = std::env::var("ZERO_FONT") {
         for profile in &mut store.profiles {
             profile.font = Some(font.clone());
@@ -394,11 +491,72 @@ impl Store {
         }
     }
 
-    /// Read a config file. `import` allows adopting iTerm2's profiles when
-    /// the file does not turn that off.
+    /// Read a config file in the old `key = value` form. `import` allows
+    /// adopting iTerm2's profiles when the file does not turn that off.
     pub fn parse(text: &str, import: bool) -> Store {
         let mut sections = parse_sections(text).into_iter();
         let (_, top) = sections.next().unwrap_or_default();
+        let sections: Vec<(String, Vec<(String, String)>)> = sections.map(|(name, entries)| (name.unwrap_or_default(), entries)).collect();
+        Store::from_entries(top, sections, import)
+    }
+
+    /// Read a JSON config file.
+    pub fn parse_json(text: &str, import: bool) -> Result<Store, String> {
+        let root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let root = root.as_object().ok_or("the file must hold one JSON object")?;
+        let mut top = Vec::new();
+        if let Some(name) = root.get("default_profile").and_then(Value::as_str) {
+            top.push(("default_profile".to_string(), name.to_string()));
+        }
+        for (key, value) in root.get("shared").and_then(Value::as_object).into_iter().flatten() {
+            match (key.as_str(), value) {
+                ("keys", Value::Object(keys)) => {
+                    for (id, binding) in keys {
+                        if let Some(binding) = scalar(binding) {
+                            top.push((format!("key.{id}"), binding));
+                        }
+                    }
+                }
+                ("ai_saved", Value::Array(list)) => {
+                    top.push(("ai_saved".to_string(), list.len().to_string()));
+                    for (i, item) in list.iter().enumerate() {
+                        for (field, value) in item.as_object().into_iter().flatten() {
+                            if let Some(value) = scalar(value) {
+                                top.push((format!("ai_saved.{}.{field}", i + 1), value));
+                            }
+                        }
+                    }
+                }
+                _ => match scalar(value) {
+                    Some(value) => top.push((key.clone(), value)),
+                    None => eprintln!("zero: ignoring config setting `{key}`: not a plain value"),
+                },
+            }
+        }
+        for key in root.keys().filter(|k| !["default_profile", "shared", "profiles"].contains(&k.as_str())) {
+            eprintln!("zero: ignoring config setting `{key}`");
+        }
+        let profiles = root.get("profiles").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut sections = Vec::new();
+        for (i, profile) in profiles.iter().enumerate() {
+            let Some(profile) = profile.as_object() else { continue };
+            let name = profile.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let entries = profile_entries(profile);
+            if i == 0 {
+                if !name.is_empty() {
+                    top.push(("profile_name".to_string(), name));
+                }
+                top.extend(entries);
+            } else {
+                sections.push((name, entries));
+            }
+        }
+        Ok(Store::from_entries(top, sections, import))
+    }
+
+    /// Build the profiles from settings: `top` for the first profile and
+    /// the shared ones, then each further profile by name.
+    fn from_entries(top: Vec<(String, String)>, sections: Vec<(String, Vec<(String, String)>)>, import: bool) -> Store {
         let wants_import = top
             .iter()
             .find(|(k, _)| k == "import_iterm2")
@@ -433,7 +591,6 @@ impl Store {
         // A section changes the profile of that name, or starts a new one
         // from the first profile.
         for (name, entries) in sections {
-            let name = name.unwrap_or_default();
             let index = match store.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(&name)) {
                 Some(index) => index,
                 None => {
@@ -457,7 +614,75 @@ impl Store {
         store
     }
 
-    /// The config file holding every profile.
+    /// The config file holding every profile, as JSON: the default
+    /// profile's name, the settings every profile shares (key bindings
+    /// among them), then each profile.
+    pub fn to_json(&self) -> String {
+        let mut shared = Map::new();
+        let mut keys = Map::new();
+        let mut saved: Vec<Map<String, Value>> = Vec::new();
+        let mut profiles = Vec::new();
+        for (i, profile) in self.profiles.iter().enumerate() {
+            let mut out = Map::new();
+            out.insert("name".into(), Value::String(profile.name.clone()));
+            let mut ansi = Vec::new();
+            let mut triggers: Vec<Map<String, Value>> = Vec::new();
+            for (key, value) in profile.entries() {
+                if let Some(id) = key.strip_prefix("key.") {
+                    if i == 0 {
+                        keys.insert(id.to_string(), Value::String(value));
+                    }
+                } else if let Some((n, field)) = key.strip_prefix("ai_saved.").and_then(|k| k.split_once('.')) {
+                    if i == 0 {
+                        let Ok(n) = n.parse::<usize>() else { continue };
+                        if saved.len() < n {
+                            saved.resize(n, Map::new());
+                        }
+                        saved[n - 1].insert(field.to_string(), Value::String(value));
+                    }
+                } else if key == "ai_saved" {
+                } else if is_shared(&key) {
+                    if i == 0 {
+                        // The file is now the source of truth; importing again
+                        // at the next launch would be overridden anyway.
+                        let value = if key == "import_iterm2" { "false".to_string() } else { value };
+                        shared.insert(key, typed(&value));
+                    }
+                } else if key.strip_prefix("color").is_some_and(|n| n.parse::<usize>().is_ok()) {
+                    ansi.push(Value::String(value));
+                } else if let Some((n, field)) = key.strip_prefix("trigger.").and_then(|k| k.split_once('.')) {
+                    let Ok(n) = n.parse::<usize>() else { continue };
+                    if triggers.len() < n {
+                        triggers.resize(n, Map::new());
+                    }
+                    let value = match field {
+                        // Written quoted for the old form, to keep spaces.
+                        "regex" | "text" => Value::String(value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(&value).to_string()),
+                        "fg" | "bg" if value == "none" => Value::Null,
+                        _ => typed(&value),
+                    };
+                    triggers[n - 1].insert(field.to_string(), value);
+                } else if key != "triggers" {
+                    out.insert(key, typed(&value));
+                }
+            }
+            out.insert("ansi".into(), Value::Array(ansi));
+            out.insert("triggers".into(), Value::Array(triggers.into_iter().map(Value::Object).collect()));
+            profiles.push(Value::Object(out));
+        }
+        shared.insert("ai_saved".into(), Value::Array(saved.into_iter().map(Value::Object).collect()));
+        shared.insert("keys".into(), Value::Object(keys));
+        let mut root = Map::new();
+        root.insert("default_profile".into(), Value::String(self.default_profile().name.clone()));
+        root.insert("shared".into(), Value::Object(shared));
+        root.insert("profiles".into(), Value::Array(profiles));
+        let mut text = serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+
+    /// The config in the old `key = value` form (Zero now only reads it).
+    #[cfg(test)]
     pub fn to_text(&self) -> String {
         let mut text = String::from("# zero settings. Written by the settings window (Cmd+,).\n");
         text.push_str(&format!("default_profile = {}\n", self.default_profile().name));
@@ -480,13 +705,17 @@ impl Store {
         text
     }
 
-    /// Write every profile to `~/.config/zero/config`.
+    /// Write every profile to `~/.config/zero/config.json`.
     pub fn save(&self) -> std::io::Result<()> {
         let Some(path) = config_path() else { return Ok(()) };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, self.to_text())
+        // Whole or not at all: written beside it, then moved into place.
+        let mut partial = path.clone().into_os_string();
+        partial.push(".partial");
+        std::fs::write(&partial, self.to_json())?;
+        std::fs::rename(&partial, &path)
     }
 
     /// Add iTerm2's profiles that are not here yet (by name). Returns how
@@ -554,6 +783,76 @@ fn parse_entries(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether a config file is JSON rather than the old `key = value` form.
+pub fn looks_like_json(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+}
+
+/// A setting's value as JSON: true and false, numbers, else text.
+fn typed(value: &str) -> Value {
+    match value {
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        _ => {}
+    }
+    // Only where it reads back the same, so nothing is reformatted.
+    if let Ok(n) = value.parse::<i64>() {
+        if n.to_string() == value {
+            return Value::from(n);
+        }
+    }
+    if let Ok(x) = value.parse::<f64>() {
+        if let Some(n) = serde_json::Number::from_f64(x).filter(|n| n.to_string() == value) {
+            return Value::Number(n);
+        }
+    }
+    Value::String(value.to_string())
+}
+
+/// A JSON value as a setting's value; `None` for lists and objects.
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Null => Some("none".to_string()),
+        _ => None,
+    }
+}
+
+/// One profile's settings from its JSON object.
+fn profile_entries(profile: &Map<String, Value>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (key, value) in profile {
+        match (key.as_str(), value) {
+            ("name", _) => {}
+            ("ansi", Value::Array(colors)) => {
+                for (i, color) in colors.iter().enumerate() {
+                    if let Some(color) = scalar(color) {
+                        out.push((format!("color{i}"), color));
+                    }
+                }
+            }
+            ("triggers", Value::Array(triggers)) => {
+                out.push(("triggers".to_string(), triggers.len().to_string()));
+                for (i, trigger) in triggers.iter().enumerate() {
+                    for (field, value) in trigger.as_object().into_iter().flatten() {
+                        let Some(value) = scalar(value) else { continue };
+                        // Quoted, as the old form keeps leading and trailing spaces.
+                        let value = if field == "regex" || field == "text" { format!("\"{value}\"") } else { value };
+                        out.push((format!("trigger.{}.{field}", i + 1), value));
+                    }
+                }
+            }
+            _ => match scalar(value) {
+                Some(value) => out.push((key.clone(), value)),
+                None => eprintln!("zero: ignoring config setting `{key}`: not a plain value"),
+            },
+        }
+    }
+    out
+}
+
 fn parse_bool(s: &str) -> Option<bool> {
     match s.to_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => Some(true),
@@ -567,6 +866,25 @@ fn opt_hex(c: Option<Rgb>) -> String {
 }
 
 impl Config {
+    /// Ask AI's settings.
+    pub fn ai(&self) -> ai::Settings {
+        ai::Settings {
+            enabled: self.ai_enabled,
+            provider: self.ai_provider,
+            model: self.ai_model.clone(),
+            endpoint: self.ai_endpoint.clone(),
+            format: self.ai_format,
+            share: self.ai_share,
+            timeout: std::time::Duration::from_secs(self.ai_timeout as u64),
+            command_prompt: self.ai_prompt_command.clone(),
+            suggest_prompt: self.ai_prompt_suggest.clone(),
+            chat_prompt: self.ai_prompt_chat.clone(),
+            suggest: self.ai_suggest,
+            check_safety: self.ai_check_safety,
+            permissions: self.ai_allow,
+        }
+    }
+
     /// Take the settings every profile shares from `other`.
     pub fn copy_shared(&mut self, other: &Config) {
         self.import_iterm2 = other.import_iterm2;
@@ -590,6 +908,20 @@ impl Config {
         self.save_command_history = other.save_command_history;
         self.instant_replay_mb = other.instant_replay_mb;
         self.undo_close_seconds = other.undo_close_seconds;
+        self.ai_provider = other.ai_provider;
+        self.ai_model = other.ai_model.clone();
+        self.ai_endpoint = other.ai_endpoint.clone();
+        self.ai_format = other.ai_format;
+        self.ai_share = other.ai_share;
+        self.ai_enabled = other.ai_enabled;
+        self.ai_timeout = other.ai_timeout;
+        self.ai_prompt_command = other.ai_prompt_command.clone();
+        self.ai_prompt_suggest = other.ai_prompt_suggest.clone();
+        self.ai_prompt_chat = other.ai_prompt_chat.clone();
+        self.ai_suggest = other.ai_suggest;
+        self.ai_check_safety = other.ai_check_safety;
+        self.ai_allow = other.ai_allow;
+        self.ai_saved = other.ai_saved.clone();
         self.bindings = other.bindings.clone();
     }
 
@@ -608,6 +940,7 @@ impl Config {
         self.scrollback = self.scrollback.min(1_000_000);
         self.instant_replay_mb = self.instant_replay_mb.min(256);
         self.undo_close_seconds = self.undo_close_seconds.min(60);
+        self.ai_timeout = self.ai_timeout.clamp(5, 3600);
         self.theme.minimum_contrast = self.theme.minimum_contrast.clamp(0.0, 1.0);
         self.bindings.resize(keys::ACTIONS.len(), String::new());
         self.triggers.truncate(MAX_TRIGGERS);
@@ -667,6 +1000,30 @@ impl Config {
         put("save_command_history", self.save_command_history.to_string());
         put("instant_replay_mb", self.instant_replay_mb.to_string());
         put("undo_close_seconds", self.undo_close_seconds.to_string());
+        put("ai_provider", self.ai_provider.key().to_string());
+        put("ai_model", self.ai_model.clone());
+        put("ai_endpoint", self.ai_endpoint.clone());
+        put("ai_format", self.ai_format.key().to_string());
+        put("ai_share", self.ai_share.key().to_string());
+        put("ai_enabled", self.ai_enabled.to_string());
+        put("ai_timeout", self.ai_timeout.to_string());
+        put("ai_prompt_command", self.ai_prompt_command.clone());
+        put("ai_prompt_suggest", self.ai_prompt_suggest.clone());
+        put("ai_prompt_chat", self.ai_prompt_chat.clone());
+        put("ai_suggest", self.ai_suggest.to_string());
+        put("ai_check_safety", self.ai_check_safety.to_string());
+        for (capability, permission) in ai::CAPABILITIES.iter().zip(self.ai_allow) {
+            put(&format!("ai_allow_{}", capability.key()), permission.key().to_string());
+        }
+        put("ai_saved", self.ai_saved.len().to_string());
+        for (i, saved) in self.ai_saved.iter().enumerate() {
+            let n = i + 1;
+            put(&format!("ai_saved.{n}.name"), saved.name.clone());
+            put(&format!("ai_saved.{n}.provider"), saved.provider.key().to_string());
+            put(&format!("ai_saved.{n}.model"), saved.model.clone());
+            put(&format!("ai_saved.{n}.endpoint"), saved.endpoint.clone());
+            put(&format!("ai_saved.{n}.format"), saved.format.key().to_string());
+        }
 
         put("command", self.command.clone());
         let dir = match self.working_dir {
@@ -800,6 +1157,25 @@ impl Config {
             "save_command_history" => set(&mut self.save_command_history, flag()),
             "instant_replay_mb" => set(&mut self.instant_replay_mb, int()),
             "undo_close_seconds" => set(&mut self.undo_close_seconds, int()),
+            "ai_provider" => set(&mut self.ai_provider, ai::Provider::parse(value)),
+            "ai_model" => set(&mut self.ai_model, Some(value.trim().to_string())),
+            "ai_endpoint" => set(&mut self.ai_endpoint, Some(value.trim().to_string())),
+            "ai_format" => set(&mut self.ai_format, ai::Format::parse(value)),
+            "ai_share" => set(&mut self.ai_share, ai::Share::parse(value)),
+            "ai_enabled" => set(&mut self.ai_enabled, flag()),
+            "ai_timeout" => set(&mut self.ai_timeout, int()),
+            "ai_prompt_command" => set(&mut self.ai_prompt_command, Some(value.to_string())),
+            "ai_prompt_suggest" => set(&mut self.ai_prompt_suggest, Some(value.to_string())),
+            "ai_prompt_chat" => set(&mut self.ai_prompt_chat, Some(value.to_string())),
+            "ai_suggest" => set(&mut self.ai_suggest, flag()),
+            "ai_check_safety" => set(&mut self.ai_check_safety, flag()),
+            "ai_saved" => match int() {
+                Some(count) if count <= 50 => {
+                    self.ai_saved.resize(count, ai::Saved { name: String::new(), provider: ai::Provider::Claude, model: String::new(), endpoint: String::new(), format: ai::Format::OpenAi });
+                    true
+                }
+                _ => false,
+            },
             "command" => set(&mut self.command, Some(value.to_string())),
             "working_dir" => set(
                 &mut self.working_dir,
@@ -884,6 +1260,25 @@ impl Config {
                 }
                 if let Some(n) = key.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()) {
                     return n < 16 && set(&mut theme.ansi[n], parse_hex(value));
+                }
+                if let Some(name) = key.strip_prefix("ai_allow_") {
+                    let Some(capability) = ai::CAPABILITIES.iter().find(|c| c.key() == name) else { return false };
+                    return set(&mut self.ai_allow[capability.index()], ai::Permission::parse(value));
+                }
+                if let Some((n, field)) = key.strip_prefix("ai_saved.").and_then(|k| k.split_once('.')) {
+                    let Some(n) = n.parse::<usize>().ok().filter(|n| (1..=50).contains(n)) else { return false };
+                    if self.ai_saved.len() < n {
+                        self.ai_saved.resize(n, ai::Saved { name: String::new(), provider: ai::Provider::Claude, model: String::new(), endpoint: String::new(), format: ai::Format::OpenAi });
+                    }
+                    let saved = &mut self.ai_saved[n - 1];
+                    return match field {
+                        "name" => set(&mut saved.name, Some(value.trim().to_string())),
+                        "provider" => set(&mut saved.provider, ai::Provider::parse(value)),
+                        "model" => set(&mut saved.model, Some(value.trim().to_string())),
+                        "endpoint" => set(&mut saved.endpoint, Some(value.trim().to_string())),
+                        "format" => set(&mut saved.format, ai::Format::parse(value)),
+                        _ => false,
+                    };
                 }
                 if let Some(id) = key.strip_prefix("key.") {
                     if let Some(i) = keys::ACTIONS.iter().position(|a| a.id == id) {
@@ -1150,6 +1545,7 @@ mod tests {
         assert_eq!(store.get(999).name, "Prod");
 
         assert_eq!(Store::parse(&store.to_text(), false), store);
+        assert_eq!(Store::parse_json(&store.to_json(), false).unwrap(), store);
 
         // Duplicate and unusable names are repaired.
         let mut messy = store.clone();
@@ -1171,6 +1567,7 @@ mod tests {
         with_triggers.profiles[1].triggers = vec![Trigger { regex: "only".into(), ..Trigger::default() }];
         let reread = Store::parse(&with_triggers.to_text(), false);
         assert_eq!(reread, with_triggers);
+        assert_eq!(Store::parse_json(&with_triggers.to_json(), false).unwrap(), with_triggers);
         assert_eq!(reread.profiles[2].triggers.len(), 0);
         // A hand-written section inherits the first profile's triggers.
         let inherited = Store::parse("trigger.1.regex = x\n[profile P]\nfont_size = 9\n", false);
@@ -1180,5 +1577,66 @@ mod tests {
         let old = Store::parse("font_size = 11\nkey.new_tab = cmd+y\n", false);
         assert_eq!((old.profiles.len(), old.profiles[0].font_size), (1, 11.0));
         assert_eq!(old.profiles[0].bindings[keys::ACTIONS.iter().position(|a| a.id == "new_tab").unwrap()], "cmd+y");
+    }
+
+    #[test]
+    fn json_config() {
+        // Every setting of a busy profile survives the JSON file.
+        let mut busy = Config::default();
+        busy.font = Some("Berkeley Mono".into());
+        busy.font_size = 12.5;
+        busy.opacity = 0.9;
+        busy.badge = "\\(session.hostname) \"x\" # y".into();
+        busy.command = "ssh -t prod 'tmux attach'".into();
+        busy.theme.bold = Some([1, 2, 3]);
+        busy.bindings[0] = "cmd+shift+t ctrl+t".into();
+        busy.ai_provider = crate::ai::Provider::Claude;
+        // (Saving turns importing from iTerm2 off: the file is the truth.)
+        busy.import_iterm2 = false;
+        busy.triggers = vec![Trigger { regex: " lead and trail ".into(), fg: Some([9, 9, 9]), bg: None, instant: true, ..Trigger::default() }];
+        let store = Store { profiles: vec![busy.clone(), Config { name: "Other".into(), id: 1, font_size: 20.0, ..busy.clone() }], default: 1 };
+        let text = store.to_json();
+        assert_eq!(Store::parse_json(&text, false).unwrap(), store);
+
+        // It reads as JSON should: typed values, grouped keys and colours.
+        let root: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(root["default_profile"], "Other");
+        assert_eq!(root["shared"]["import_iterm2"], false);
+        assert_eq!(root["shared"]["ai_provider"], "claude");
+        assert_eq!(root["shared"]["keys"]["new_window"], "cmd+shift+t ctrl+t");
+        let first = &root["profiles"][0];
+        assert_eq!((first["name"].as_str(), first["font_size"].as_f64(), first["opacity"].as_f64()), (Some("Default"), Some(12.5), Some(0.9)));
+        assert_eq!(first["scrollback"], 10_000);
+        assert_eq!(first["blur"], false);
+        assert_eq!(first["ansi"].as_array().unwrap().len(), 16);
+        assert_eq!(first["triggers"][0]["regex"], " lead and trail ");
+        assert_eq!(first["triggers"][0]["bg"], Value::Null);
+        assert!(first.get("keys").is_none() && first.get("import_iterm2").is_none());
+        // Only the first profile carries the shared settings.
+        assert!(root["profiles"][1].get("tab_bar_always").is_none());
+
+        // A short hand-written file: the rest are defaults; later profiles
+        // start from the first; settings in the wrong place are ignored.
+        let hand = r##"{
+            "shared": {"tab_bar_always": true, "keys": {"new_tab": "cmd+y"}},
+            "profiles": [
+                {"name": "Main", "font_size": 14, "ansi": ["#010101"]},
+                {"name": "Prod", "background": "#300000", "tab_bar_always": false, "triggers": [{"regex": "error", "action": "highlight"}]}
+            ],
+            "default_profile": "prod",
+            "colour": "nope"
+        }"##;
+        let store = Store::parse_json(hand, false).unwrap();
+        assert_eq!(store.default, 1);
+        let (main, prod) = (&store.profiles[0], &store.profiles[1]);
+        assert_eq!((main.name.as_str(), main.font_size, main.theme.ansi[0]), ("Main", 14.0, [1, 1, 1]));
+        assert_eq!((prod.font_size, prod.theme.bg, prod.triggers.len()), (14.0, [0x30, 0, 0], 1));
+        assert!(store.profiles.iter().all(|p| p.tab_bar_always));
+        assert_eq!(main.bindings[keys::ACTIONS.iter().position(|a| a.id == "new_tab").unwrap()], "cmd+y");
+
+        // Broken JSON is an error, not a silently empty config.
+        assert!(Store::parse_json("{\"shared\": {", false).is_err());
+        assert!(Store::parse_json("[1, 2]", false).is_err());
+        assert!(looks_like_json("  \n{}") && !looks_like_json("font_size = 12"));
     }
 }

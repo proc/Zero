@@ -5,6 +5,8 @@ panes, scrollback, selection, and true colour. Rendering goes through `wgpu`
 (Metal on macOS, Vulkan/DX12 elsewhere): every cell background, glyph, cursor
 and UI element is an instanced quad drawn in one draw call from a glyph atlas.
 
+If Zero is useful to you, you can [buy me a coffee](https://buymeacoffee.com/petertran) ☕
+
 ## Run
 
 ```bash
@@ -41,6 +43,13 @@ cargo run --release -- --snapshot out.png --exec 'ls -la'
 | Cmd+Shift+H / Cmd+Opt+S | Paste history / snippets |
 | Cmd+Shift+; | Command history (shell integration) |
 | Cmd+; | Autocomplete what is being typed |
+| Cmd+Y | Ask AI for the command that does what you describe |
+| Cmd+Shift+Y | AI chat about the focused session |
+| → (with a grey suggestion showing) | Take the AI's suggestion for the rest of the line |
+| Cmd+Shift+O | Open Quickly: jump to any pane, or open a profile or arrangement |
+| Cmd+Opt+A | Annotate the selected text |
+| Cmd+Opt+Shift+B | Show or hide the toolbelt |
+| Cmd+Opt+R | Run a coprocess on the pane, or stop it |
 | Cmd+Shift+E | Show or hide timestamps |
 | Cmd+Opt+B | Instant replay: step back through what the screen showed |
 | Cmd+Opt+I / Cmd+Shift+I | Broadcast input to the tab's panes / to every tab's panes |
@@ -198,10 +207,12 @@ focused pane is and how the machine is doing. Cmd+Shift+B shows and hides it;
 Settings → Appearance → Status bar has the same switch, the position and
 what it shows. In the config file:
 
-```
-status_bar = true
-status_bar_top = false
-status_bar_components = directory, git, job, spacer, cpu, memory, clock
+```json
+"shared": {
+  "status_bar": true,
+  "status_bar_top": false,
+  "status_bar_components": "directory, git, job, spacer, cpu, memory, clock"
+}
 ```
 
 The components appear in the order written. `spacer` pushes what follows to
@@ -642,11 +653,13 @@ text: a way to tell the production shell from the others at a glance. Each
 profile can have one (Settings → Appearance → Badge), with its colour and
 opacity:
 
-```
-[profile Prod]
-badge = PROD \(session.hostname)
-badge_color = #ff0000
-badge_opacity = 0.5
+```json
+{
+  "name": "Prod",
+  "badge": "PROD \\(session.hostname)",
+  "badge_color": "#ff0000",
+  "badge_opacity": 0.5
+}
 ```
 
 `\(name)` placeholders, as in iTerm2, are filled in for each pane:
@@ -680,8 +693,8 @@ shortcut anywhere, in any application, and goes away when you press it again.
 Choose the shortcut in Settings → Keys → Hotkey window (for example
 `alt+space` or ``ctrl+` ``), or in the config file:
 
-```
-hotkey = alt+space
+```json
+"shared": { "hotkey": "alt+space" }
 ```
 
 The window spans the screen below the menu bar, floats above other windows and
@@ -755,13 +768,19 @@ Notifications and commands are limited to ten a second per window.
 
 In the config file a profile's triggers look like this:
 
+```json
+"triggers": [
+  {
+    "regex": "^Continue\\? \\[y/n\\]",
+    "action": "send",
+    "text": "y\\n",
+    "instant": true
+  }
+]
 ```
-triggers = 1
-trigger.1.regex = "^Continue\? \[y/n\]"
-trigger.1.action = send
-trigger.1.text = "y\n"
-trigger.1.instant = true
-```
+
+(In JSON a backslash is written twice: `"\\?"` is the regex `\?`, and `"y\\n"`
+is Zero's `y\n`, which sends y and Return.)
 
 Actions are `highlight` (with `fg` and `bg` colours), `bell`, `notify`, `send`
 and `run`.
@@ -788,17 +807,23 @@ title-bar theme, pane dimming and keys are shared by all profiles. iTerm2's
 profiles are all imported the first time, and "Import from iTerm2" adds any
 that are missing later.
 
-In `~/.config/zero/config` the first profile is the lines at the top, and each
-other profile is a section listing what differs from it:
+In `~/.config/zero/config.json` the first profile in `profiles` is the base,
+and each later one starts from it and lists what differs:
 
+```json
+{
+  "default_profile": "Default",
+  "shared": { "tab_bar_always": true },
+  "profiles": [
+    { "name": "Default", "font_size": 12 },
+    { "name": "Production", "background": "#2a0f12", "command": "ssh prod" }
+  ]
+}
 ```
-default_profile = Default
-font_size = 12
 
-[profile Production]
-background = #2a0f12
-command = ssh prod
-```
+Settings shared by every profile (the tab bar, status bar, hotkey window,
+AI, key bindings in `"keys"` and so on) go in `shared`; the settings window
+writes the full list, which is the easiest way to see every name.
 
 A new window opens just below and to the right of the current one, in the
 focused session's directory (unless Settings → General says otherwise).
@@ -826,6 +851,249 @@ Mouse: drag to select (double-click for a word or more, see "Smart selection"; t
 resize splits, wheel to scroll. Hold Shift to select while an application has
 mouse reporting on.
 
+## AI
+
+Zero can ask an AI model for help in three ways, all off until you turn them
+on in Settings → AI:
+
+- **Ask AI (Cmd+Y):** describe what you want and get a command to run.
+- **Suggestions while typing:** the rest of the command line, shown in grey.
+- **AI chat (Cmd+Shift+Y):** a conversation about a session, with tools the
+  AI can use to look at it and act on it, each only with your permission.
+
+### Setting it up
+
+In Settings → AI:
+
+- **Consent:** "Enable generative AI features". While it is off, nothing is
+  ever sent anywhere.
+- **Provider and model:**
+
+  | Provider | Default model | Key |
+  |---|---|---|
+  | Claude (Anthropic) | `claude-opus-5-5` | from console.anthropic.com, or `$ANTHROPIC_API_KEY` |
+  | ChatGPT (OpenAI) | `gpt-5` | from platform.openai.com, or `$OPENAI_API_KEY` |
+  | Gemini (Google) | `gemini-2.5-flash` | from aistudio.google.com, or `$GEMINI_API_KEY` |
+  | Custom endpoint | (you set it) | optional |
+
+  Leave the model empty for the default, or name any model the provider
+  offers.
+- **Endpoint:** for the three providers, leave it empty to use their own
+  address, or set it to go through a proxy. For a custom endpoint, give the
+  full URL and its request format. OpenAI chat completions covers Ollama
+  (`http://localhost:11434/v1/chat/completions`), LM Studio, vLLM and most
+  gateways. Anthropic messages covers proxies in front of Claude.
+- **API key:** paste it and press Save. It goes into the macOS Keychain
+  (under "Zero AI"), never into the config file, and is sent only to the
+  endpoint it is for.
+- **Saved models:** save the current provider, model and endpoint under a
+  name and switch back with one click. Keys stay per provider.
+- **Timeout:** the longest wait for an answer (120 seconds unless you change
+  it).
+- **Send along:** what is added to Ask AI and suggestions: nothing beyond the
+  OS and shell names (the default); also the session's directory and last
+  command; or also the last 40 lines on screen.
+
+Zero sends the whole conversation with every request and keeps nothing at
+the provider between them. With Claude it asks for low effort on the short
+answers (Ask AI, suggestions, safety checks) and allows Anthropic's
+automatic fallback model if a request is declined. Requests are billed to
+your account by the provider.
+
+### Ask AI
+
+Press Cmd+Y, describe what you want to do next ("undo my last commit but keep
+the changes"), and press Return. The model suggests a command with a one-line
+reason. Return again types it at the prompt, where you can read it, change it
+and run it yourself. Zero never runs it for you. Change the question and
+press Return to ask again; Esc or Cmd+Y closes the panel.
+
+### Suggestions while typing
+
+With "Suggest the rest of the command line as I type" on, a pause while
+typing at a shell prompt sends the line typed so far, and the model's
+completion appears after the cursor in grey. → at the end of the line takes
+it (it is typed, not run); keep typing to ignore it. A suggestion that still
+fits what you type stays without asking again, and answers are remembered,
+so retyping a line does not ask twice.
+
+Because everything typed at a prompt is sent, nothing is sent:
+
+- at a password prompt (`sudo`, `ssh`, `read -s`);
+- for a line starting with a space (shells keep those out of history too);
+- while a program is running or a full-screen program has the screen;
+- without shell integration, which tells Zero where the prompt is.
+
+### AI chat
+
+Cmd+Shift+Y opens a chat about the session in front. Ask what went wrong,
+how to do something, or for something to be done. The AI has these tools,
+and each needs the permission set for it in Settings → AI → Chat
+permissions:
+
+| Permission | What the AI can do |
+|---|---|
+| Check terminal state | see the directory, shell, running program, last command and its exit status |
+| Run commands | run a command apart from your session (with `/bin/sh`, in its directory, two-minute limit) and read the output |
+| Control the terminal | type into your session, and press Return |
+| View contents | read the screen and recent scrollback |
+| View manpages | read manual pages |
+| Write to the clipboard | put text on the clipboard |
+| Write to the filesystem | create or change a file (relative paths are in the session's directory) |
+| Open the web browser | open an http or https page |
+
+Each permission is one of:
+
+- **Ask Each Time** (the default for all of them): the chat shows exactly
+  what it wants to do (the command, the text, the file and its contents) with
+  Allow Once, Always Allow in This Chat, and Deny.
+- **Always Allow**: it just does it.
+- **Never Allow**: it is told it can't.
+
+"Always allow in this chat" lasts until New Chat or the window closes.
+
+With "Use AI to check the safety of commands" on, every command the chat
+would run or press Return on is first sent to the model in a separate request
+asking whether it is safe. One judged unsafe, or one the check could not
+judge, always asks you first, with the reason shown, even under Always Allow.
+
+The chat stays with the session it was opened from. If that session closes,
+tools that need it fail and say so. Stop ends a turn; New Chat starts over.
+
+### Prompts
+
+Settings → AI → Prompts holds the three prompts Zero uses. Edit a copy to
+change one, or leave it empty for the built-in one. They are templates:
+
+| Variable | Is |
+|---|---|
+| `\(shell)` | your shell (`zsh`) |
+| `\(uname)` | the OS (`macOS`) |
+| `\(cwd)` | the session's directory, when "Send along" allows it |
+| `\(ai.prompt)` | what you asked (Ask AI) |
+| `\(line)` | the command line typed (suggestions) |
+
+The chat's prompt is its system prompt. Ask AI's answer is read
+generously: a `COMMAND:` line if there is one, else its first line.
+
+### In the config file
+
+```json
+"shared": {
+  "ai_enabled": true,
+  "ai_provider": "claude",
+  "ai_model": "",
+  "ai_endpoint": "",
+  "ai_format": "openai",
+  "ai_share": "none",
+  "ai_timeout": 120,
+  "ai_suggest": false,
+  "ai_check_safety": true,
+  "ai_allow_terminal_state": "allow",
+  "ai_allow_run_commands": "ask",
+  "ai_allow_write_files": "never",
+  "ai_prompt_command": "",
+  "ai_saved": [
+    { "name": "Local", "provider": "custom", "model": "llama3.1", "endpoint": "http://localhost:11434/v1/chat/completions", "format": "openai" }
+  ]
+}
+```
+
+`ai_provider` is `off`, `claude`, `openai`, `gemini` or `custom`; `ai_share`
+is `none`, `directory` or `screen`; each `ai_allow_…` (`terminal_state`,
+`run_commands`, `control_terminal`, `view_contents`, `view_manpages`,
+`write_clipboard`, `write_files`, `open_browser`) is `ask`, `allow` or
+`never`.
+
+## Open Quickly
+
+Cmd+Shift+O lists every pane in every window, each with its directory, the
+program running in it, its host and which tab it is in, followed by a new tab
+with each profile and each saved window arrangement. Type to narrow the list:
+every word typed must appear in the name or the details, so `zero vim` finds
+the pane running vim in `~/src/zero`. Return (or a click) goes there: it
+brings that window forward, opens the tab or restores the arrangement. Esc or
+the shortcut again closes it.
+
+## Automatic profile switching
+
+A pane can take on another profile depending on where it is: a red background
+while you are root or ssh'd into production, a different font in a project
+folder. In Settings → Terminal → Automatic profile switching (or `switch_rules`
+in the profile's entry in the config file), give the profile a comma-separated
+list of rules:
+
+```json
+{
+  "name": "Production",
+  "switch_rules": "prod-*, root@, deploy@*.example.com:/srv/*, ~/work/*, &psql"
+}
+```
+
+| Rule | Matches |
+|---|---|
+| `prod-*` | a host (a bare word is a host; case is ignored) |
+| `root@` | a user |
+| `~/work/*`, `/srv/app` | a directory (`*` also matches deeper folders) |
+| `deploy@*.example.com:/srv/*` | all of user, host and directory |
+| `&vim` | the program running in the pane |
+
+`*` matches anything and `?` one character. When several profiles match, the
+most specific rule wins: a host outweighs a user, a user a directory, a
+directory a job, and a part spelled out outweighs one with wildcards. When no
+rule matches any more, the pane goes back to its own profile. Choosing a
+profile for the pane yourself (Cmd+O) makes that its own.
+
+Users, hosts and directories come from shell integration, which now also
+reports `user@host` the way iTerm2's does, so a remote machine with iTerm2's
+shell integration installed works too. The program is asked of the system.
+
+## Annotations
+
+Select some text and press Cmd+Opt+A to put a note on it. The text gets a
+yellow underline; point at it to see the note in the pane's corner. Annotate
+the same text again to change the note, or save an empty note to remove it.
+Notes stay on their text when the window is resized and lines rewrap, are kept
+with the restored session, and are listed in the toolbelt. Cmd+K clears them
+with the scrollback.
+
+Programs can add notes too, as in iTerm2:
+
+```bash
+printf '\e]1337;AddAnnotation=%d|%s\a' 8 "the note"   # on the next 8 cells
+printf '\e]1337;AddAnnotation=%s|%d|%d|%d\a' "the note" 8 0 3   # 8 cells from column 0, row 3
+```
+
+## Toolbelt
+
+Cmd+Opt+Shift+B shows a column down the window's right side:
+
+- **Jobs**: the processes running in the focused pane, with their ids.
+- **Notes**: the focused pane's annotations, with the text each is on. Click
+  one to scroll to it.
+- **Recent directories** and **recent commands**, from the command history.
+  Click one to type `cd '<directory>'` or the command at the prompt. Nothing
+  is run until you press Return.
+
+## Coprocesses
+
+A coprocess is a program that watches a pane and types into it. Press
+Cmd+Opt+R, enter a command, and press Return: from then on it receives
+everything the pane prints on its standard input, and whatever it writes is
+typed into the pane as if from the keyboard. For example, to answer a prompt
+that keeps asking:
+
+```
+sed -ln 's/.*Continue?.*/yes/p'
+```
+
+The pane shows a COPROCESS tag while one runs. Cmd+Opt+R again stops it, and
+a line in the pane says when it ends by itself. It runs with `/bin/sh` in the
+pane's directory, with `ZERO_PANE` set to the pane's scripting API id; its
+error output is discarded. Output it is too slow to read is dropped rather
+than slowing the terminal. Keep in mind that it types into your shell: it can
+run anything you could.
+
 ## Clickable file paths
 
 Cmd+click a file name in any output to open it, at the line it points to.
@@ -847,8 +1115,8 @@ session's directory (shell integration keeps this right after `cd`, even over
 What a file opens in is per profile, in Settings → Terminal → Clicked files,
 or in the config file:
 
-```
-open_files_with = vscode
+```json
+"open_files_with": "vscode"
 ```
 
 | `open_files_with` | Opens |
@@ -865,9 +1133,9 @@ with the path already quoted, so don't put quotes around them. Left empty it
 is `${VISUAL:-${EDITOR:-vi}} +{line} {file}`, which opens vim, neovim, nano,
 emacs or micro at the line. For example:
 
-```
-open_files_with = tab
-open_files_command = nvim +{line} {file}
+```json
+"open_files_with": "tab",
+"open_files_command": "nvim +{line} {file}"
 ```
 
 The new tab is named after the file and closes when the editor quits. If an
@@ -906,7 +1174,14 @@ editor app is missing, the file opens in its default application instead.
 ## Settings
 
 Cmd+, opens the settings window. Changes apply immediately and are saved to
-`~/.config/zero/config` (plain `key = value` lines you can also edit by hand).
+`~/.config/zero/config.json`, which you can also edit by hand (see
+"Profiles" for its layout). Zero reads it when it starts. If the file is not
+valid JSON, Zero starts with its defaults, says so in the first window, and
+keeps a copy as `config.json.broken` so the next save does not lose your edits.
+
+Earlier versions kept the config in `~/.config/zero/config`, as `key = value` lines.
+Zero still reads that file when there is no `config.json`, and writes
+`config.json` at the next save; the old file is left as it was.
 
 | Tab | What it controls |
 | --- | --- |
@@ -928,3 +1203,26 @@ glyphs fall back to other installed fonts, and emoji render in colour.
 
 iTerm2's Python library itself: Zero's scripting API is its own, smaller
 protocol (see "Scripting API"), so iTerm2 scripts do not run unchanged.
+
+## Releasing
+
+`.github/workflows/release.yml` builds a universal app (Apple silicon and
+Intel), runs the tests, packages it with `scripts/package.sh universal` and
+publishes the disk image and its SHA-256 checksum as a GitHub release. To
+release, set `version` in `Cargo.toml`, commit, then tag and push:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The tag must match the version in `Cargo.toml`. A tag with a hyphen
+(`v0.2.0-beta.1`) becomes a pre-release. Running the workflow by hand from
+the Actions tab builds the disk image and keeps it as a workflow artifact
+without making a release. The app is signed ad hoc, not notarized, so
+macOS warns the first time it is opened from a download: right-click it and
+choose Open.
+
+## Support
+
+If Zero is useful to you, you can support its development at
+[buymeacoffee.com/petertran](https://buymeacoffee.com/petertran).

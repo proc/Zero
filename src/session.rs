@@ -288,7 +288,15 @@ mod tests {
         session.clear();
         assert!(session.load().is_none() && !session.file(&a).exists());
         drop(session);
-        assert!(Session::open(Some(config.clone())).is_some());
+        // (A process another test is starting may hold a copy of the lock
+        // until it execs, so give it a moment.)
+        let reopened = (0..100).any(|_| {
+            Session::open(Some(config.clone())).is_some() || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(reopened);
         let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 

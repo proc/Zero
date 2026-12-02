@@ -1,15 +1,19 @@
 //! zero — a GPU-rendered terminal emulator with tabs and split panes.
 
+mod ai;
 mod api;
 mod arrange;
 mod autoswitch;
 mod badge;
+mod chat;
+mod chatting;
 mod clips;
 mod clock;
 mod commands;
 mod complete;
 mod config;
 mod copymode;
+mod coprocess;
 mod editor;
 mod findbar;
 mod font;
@@ -35,6 +39,7 @@ mod tabbar;
 mod term;
 mod theme;
 mod tmux;
+mod toolbelt;
 mod triggers;
 
 use std::collections::HashMap;
@@ -74,6 +79,12 @@ enum UserEvent {
     Unlocked(WindowId, bool),
     /// A request from the scripting API.
     Api(api::Call),
+    /// Ask AI answered the window's request with this serial.
+    Ai(WindowId, u64, Result<ai::Suggestion, String>),
+    /// News for the AI chat.
+    Chat(chatting::ChatEvent),
+    /// An AI suggestion for this line arrived.
+    Suggested(WindowId, u64, String, Result<String, String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +147,8 @@ struct Pane {
     /// it is.
     home: Option<u32>,
     facts: autoswitch::Facts,
+    /// The coprocess running on this pane, if any.
+    coproc: Option<coprocess::Coprocess>,
 }
 
 impl Pane {
@@ -388,6 +401,28 @@ struct State {
     find_hover: Option<findbar::Hit>,
     /// The link under the pointer while Cmd is held, and its pane.
     link: Option<(usize, term::Link)>,
+    /// The toolbelt, while it shows, and when to look again at the jobs.
+    belt: Option<toolbelt::Belt>,
+    belt_due: Instant,
+    /// The AI chat was asked for.
+    wants_chat: bool,
+    /// Ask AI: the serial of the request awaited.
+    ai_serial: u64,
+    /// AI suggestions while typing: the one showing (pane, line typed,
+    /// the rest), the line last seen and in which pane, when to ask, the
+    /// request awaited, and answers already had.
+    ghost: Option<(usize, String, String)>,
+    suggest_seen: Option<String>,
+    suggest_pane: usize,
+    suggest_due: Option<Instant>,
+    suggest_serial: u64,
+    suggest_cache: Vec<(String, String)>,
+    /// The last coprocess command, offered again.
+    last_coprocess: String,
+    /// The note the pointer is over: its pane and text.
+    note_hover: Option<(usize, String)>,
+    /// The text being annotated: its pane, first and last cell.
+    annotating: Option<(usize, Pos, Pos)>,
     /// Whether the find bar was last used in regex mode.
     find_regex: bool,
     last_bar_click: Option<Instant>,
@@ -573,6 +608,19 @@ impl State {
             bar_hover: None,
             find_hover: None,
             link: None,
+            note_hover: None,
+            last_coprocess: String::new(),
+            ai_serial: 0,
+            wants_chat: false,
+            ghost: None,
+            suggest_seen: None,
+            suggest_pane: 0,
+            suggest_due: None,
+            suggest_serial: 0,
+            suggest_cache: Vec::new(),
+            belt: None,
+            belt_due: Instant::now(),
+            annotating: None,
             find_regex: false,
             last_bar_click: None,
             last_click: None,
@@ -783,6 +831,7 @@ impl State {
                     replay: None,
                     home: None,
                     facts: autoswitch::Facts::default(),
+                    coproc: None,
                 })
             }
             Err(e) => {
@@ -969,6 +1018,7 @@ impl State {
                 replay: None,
                 home: None,
                 facts: autoswitch::Facts::default(),
+                coproc: None,
             });
             // A pane added to a window we already show (a split) takes the
             // focus, as it does in tmux.
@@ -1357,6 +1407,22 @@ impl State {
                 self.clips = None;
                 self.type_into(|_| Some(text.clone()));
             }
+            Some(clips::Request::AskAi(text)) => self.ask_ai(&text),
+            Some(clips::Request::Coprocess(command)) => {
+                self.clips = None;
+                self.start_coprocess(&command);
+            }
+            Some(clips::Request::Annotate(text)) => {
+                self.clips = None;
+                if let Some((id, start, end)) = self.annotating.take() {
+                    if let Some(pane) = self.pane_by_id(id) {
+                        if pane.term.annotate(start, end, &text) {
+                            pane.unsaved = true;
+                        }
+                    }
+                }
+                self.note_hover = None;
+            }
             Some(request @ clips::Request::Go(_)) => {
                 self.clips = None;
                 self.clip_request = Some(request);
@@ -1364,6 +1430,275 @@ impl State {
             Some(request) => self.clip_request = Some(request),
             None => {}
         }
+    }
+
+    /// Open Ask AI, or close it.
+    fn toggle_ask_ai(&mut self) {
+        if self.clips.as_ref().is_some_and(|panel| panel.mode == clips::Mode::Ai) {
+            self.clips = None;
+            self.ai_serial += 1;
+            self.window.request_redraw();
+            return;
+        }
+        let settings = self.cfg().ai();
+        let intro = match settings.unavailable() {
+            Some(why) => why.to_string(),
+            None => format!("{} suggests a command; it is typed at the prompt for you to run, never run for you.", settings.provider.short()),
+        };
+        let mut panel = clips::Panel::new(clips::Mode::Ai, &clips::History::default(), &clips::Book::default(), None);
+        panel.naming = Some(intro);
+        (self.picker, self.passwords, self.arranger) = (None, None, None);
+        self.clips = Some(panel);
+        self.reset_blink();
+        self.window.request_redraw();
+    }
+
+    /// Send what was asked, with as much about the session as the
+    /// settings allow; the answer comes back as a `UserEvent::Ai`.
+    fn ask_ai(&mut self, ask: &str) {
+        let settings = self.cfg().ai();
+        let focus = self.tabs.get(self.active).map(|tab| tab.focus);
+        let context = focus.map(|id| self.ai_context(id, settings.share)).unwrap_or_default();
+        let key = ai::keys::get(settings.provider);
+        let request = ai::command_request(&settings, key.as_deref(), ask, &context);
+        let debug = std::env::var_os("ZERO_DEBUG").is_some();
+        let Some(panel) = self.clips.as_mut().filter(|p| p.mode == clips::Mode::Ai) else { return };
+        panel.answer = None;
+        match request {
+            Err(e) => panel.naming = Some(e),
+            Ok(request) => {
+                if debug {
+                    // Never the headers: they hold the key.
+                    eprintln!("ask ai: {} model {:?}\n{}", request.url, request.body["model"], ai::command_message(&settings, ask, &context));
+                }
+                panel.busy = true;
+                panel.naming = Some(format!("Asking {}\u{2026}", settings.provider.short()));
+                self.ai_serial += 1;
+                let (serial, proxy, window) = (self.ai_serial, self.proxy.clone(), self.window.id());
+                std::thread::spawn(move || {
+                    let answer = ai::send(&request);
+                    let _ = proxy.send_event(UserEvent::Ai(window, serial, answer));
+                });
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    /// What the AI may be told about pane `id`: its shell and OS always,
+    /// and as much more as `share` allows.
+    fn ai_context(&self, id: usize, share: ai::Share) -> ai::Context {
+        let mut context = ai::Context {
+            shell: std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "sh".into()),
+            os: if cfg!(target_os = "macos") { "macOS".into() } else { std::env::consts::OS.into() },
+            ..ai::Context::default()
+        };
+        let Some(pane) = self.tabs.iter().flat_map(|t| &t.panes).find(|p| p.id == id) else { return context };
+        if share != ai::Share::Nothing {
+            context.dir = scripting::pane_cwd(pane);
+            context.last = pane.term.marks.iter().rev().find(|m| m.end.is_some()).and_then(|m| Some((m.command.clone()?, m.exit)));
+        }
+        if share == ai::Share::Screen {
+            context.screen = Some(screen_text(&pane.term, 40)).filter(|s| !s.is_empty());
+        }
+        context
+    }
+
+    // ---- AI suggestions while typing ----------------------------------------
+
+    /// Look at what is being typed in the focused pane: keep a suggestion
+    /// that still fits, and once typing pauses ask for a new one. Returns
+    /// when to look again.
+    fn suggest_tick(&mut self, now: Instant) -> Option<Instant> {
+        let settings = self.cfg().ai();
+        if !settings.suggest || settings.unavailable().is_some() {
+            self.ghost = None;
+            return None;
+        }
+        let Some(pane) = self.tabs.get(self.active).and_then(|tab| tab.panes.iter().find(|p| p.id == tab.focus)) else { return None };
+        let line = suggestable(pane);
+        let id = pane.id;
+        if line.as_deref() != self.suggest_seen.as_deref() || self.suggest_pane != id {
+            // Typing goes on: a suggestion that still continues it stays.
+            self.ghost = match (&self.ghost, &line) {
+                (Some((pane, asked, rest)), Some(now_line)) if *pane == id => {
+                    let whole = format!("{asked}{rest}");
+                    whole.strip_prefix(now_line.as_str()).filter(|r| !r.is_empty()).map(|r| (id, now_line.clone(), r.to_string()))
+                }
+                _ => None,
+            };
+            self.suggest_seen = line.clone();
+            self.suggest_pane = id;
+            self.suggest_due = line.as_ref().filter(|l| l.trim().len() >= 2 && self.ghost.is_none()).map(|_| now + Duration::from_millis(650));
+            self.window.request_redraw();
+        }
+        let due = self.suggest_due?;
+        if now < due {
+            return Some(due);
+        }
+        self.suggest_due = None;
+        let line = line?;
+        if let Some((_, rest)) = self.suggest_cache.iter().find(|(asked, _)| *asked == line) {
+            self.ghost = Some((id, line.clone(), rest.clone())).filter(|(_, _, rest)| !rest.is_empty());
+            self.window.request_redraw();
+            return None;
+        }
+        let context = self.ai_context(id, settings.share);
+        let request = ai::single(&settings, ai::keys::get(settings.provider).as_deref(), "You complete shell command lines.", &ai::suggest_message(&settings, &line, &context));
+        let Ok(request) = request else { return None };
+        self.suggest_serial += 1;
+        let (serial, proxy, window) = (self.suggest_serial, self.proxy.clone(), self.window.id());
+        if std::env::var_os("ZERO_DEBUG").is_some() {
+            eprintln!("suggest: asking about {line:?}");
+        }
+        std::thread::spawn(move || {
+            let answer = ai::send_text(&request);
+            let _ = proxy.send_event(UserEvent::Suggested(window, serial, line, answer));
+        });
+        None
+    }
+
+    /// A suggestion arrived: show it if that line is still what is typed.
+    fn suggested(&mut self, serial: u64, line: String, answer: Result<String, String>) {
+        let rest = match &answer {
+            Ok(text) => ai::completion(text, &line).unwrap_or_default(),
+            Err(e) => {
+                if std::env::var_os("ZERO_DEBUG").is_some() {
+                    eprintln!("suggest: {e}");
+                }
+                return;
+            }
+        };
+        if std::env::var_os("ZERO_DEBUG").is_some() {
+            eprintln!("suggest: {line:?} + {rest:?}");
+        }
+        self.suggest_cache.retain(|(asked, _)| *asked != line);
+        self.suggest_cache.push((line.clone(), rest.clone()));
+        if self.suggest_cache.len() > 50 {
+            self.suggest_cache.remove(0);
+        }
+        if serial == self.suggest_serial && self.suggest_seen.as_deref() == Some(line.as_str()) && !rest.is_empty() {
+            self.ghost = Some((self.suggest_pane, line, rest));
+            self.window.request_redraw();
+        }
+    }
+
+    /// → at the end of the line takes the suggestion: it is typed, not run.
+    fn accept_suggestion(&mut self, event: &KeyEvent, mods: ModifiersState) -> bool {
+        if event.logical_key != Key::Named(NamedKey::ArrowRight) || mods.shift_key() || mods.alt_key() || mods.control_key() {
+            return false;
+        }
+        self.take_suggestion()
+    }
+
+    /// Type the suggestion showing, if it still fits what is typed.
+    fn take_suggestion(&mut self) -> bool {
+        let Some((id, line, rest)) = self.ghost.clone() else { return false };
+        let Some(pane) = self.focused_pane().filter(|p| p.id == id) else { return false };
+        if suggestable(pane).as_deref() != Some(line.as_str()) {
+            return false;
+        }
+        pane.write(rest.into_bytes());
+        self.ghost = None;
+        self.window.request_redraw();
+        true
+    }
+
+    /// Show what Ask AI answered, unless it was cancelled meanwhile.
+    fn ai_answered(&mut self, serial: u64, answer: Result<ai::Suggestion, String>) {
+        if serial != self.ai_serial {
+            return;
+        }
+        let Some(panel) = self.clips.as_mut().filter(|p| p.mode == clips::Mode::Ai) else { return };
+        if std::env::var_os("ZERO_DEBUG").is_some() {
+            eprintln!("ask ai: answer {answer:?}");
+        }
+        panel.busy = false;
+        match answer {
+            Ok(suggestion) => {
+                panel.asked = panel.title.trim().to_string();
+                panel.answer = Some((suggestion.command, suggestion.why));
+                panel.naming = None;
+            }
+            Err(e) => panel.naming = Some(e),
+        }
+        self.reset_blink();
+        self.window.request_redraw();
+    }
+
+    /// Stop the focused pane's coprocess, or ask for a command to start one.
+    fn toggle_coprocess(&mut self) {
+        if self.clips.as_ref().is_some_and(|panel| panel.mode == clips::Mode::Coprocess) {
+            self.clips = None;
+            self.window.request_redraw();
+            return;
+        }
+        let Some(pane) = self.focused_pane() else { return };
+        if let Some(mut coproc) = pane.coproc.take() {
+            coproc.stop();
+            pane.term.notice(&format!("Coprocess `{}` stopped.", coproc.command));
+            self.window.request_redraw();
+            return;
+        }
+        if !matches!(pane.io, Io::Pty(_)) || pane.tmux.is_some() {
+            return;
+        }
+        let mut panel = clips::Panel::new(clips::Mode::Coprocess, &clips::History::default(), &clips::Book::default(), None);
+        panel.naming = Some("It reads this session's output, and what it prints is typed here.".into());
+        panel.title = self.last_coprocess.clone();
+        (self.picker, self.passwords, self.arranger) = (None, None, None);
+        self.clips = Some(panel);
+        self.reset_blink();
+        self.window.request_redraw();
+    }
+
+    fn start_coprocess(&mut self, command: &str) {
+        self.last_coprocess = command.to_string();
+        let proxy = self.proxy.clone();
+        let window = self.window.id();
+        let serial = self.serial;
+        let Some(pane) = self.focused_pane() else { return };
+        let dir = pane.term.cwd.clone().map(PathBuf::from).or_else(|| pane.os_cwd());
+        let env = [("ZERO_PANE".to_string(), api::pane_id(serial, pane.id))];
+        let wake = move || {
+            let _ = proxy.send_event(UserEvent::Wake(window));
+        };
+        match coprocess::Coprocess::start(command, dir, &env, wake) {
+            Ok(coproc) => pane.coproc = Some(coproc),
+            Err(e) => pane.term.notice(&format!("Coprocess `{command}` could not start: {e}")),
+        }
+        self.window.request_redraw();
+    }
+
+    /// Annotate the selected text: ask for the note, showing the one it
+    /// has if any. The shortcut again, or Esc, cancels.
+    fn start_annotating(&mut self) {
+        if self.clips.as_ref().is_some_and(|panel| panel.mode == clips::Mode::Annotate) {
+            self.clips = None;
+            self.annotating = None;
+            self.window.request_redraw();
+            return;
+        }
+        let Some(pane) = self.focused_pane() else { return };
+        let chosen = pane.sel.as_ref().filter(|s| s.active && pane.replay.is_none()).map(|s| (s.start.min(s.end), s.start.max(s.end)));
+        let Some((start, end)) = chosen.filter(|_| !pane.term.alt) else {
+            if std::env::var_os("ZERO_DEBUG").is_some() {
+                eprintln!("annotate: nothing selected");
+            } else {
+                platform::beep();
+            }
+            return;
+        };
+        let text = pane.term.selection_text(start, end);
+        let existing = pane.term.note_at(start).map(|n| n.text.clone()).unwrap_or_default();
+        let id = pane.id;
+        let mut panel = clips::Panel::new(clips::Mode::Annotate, &clips::History::default(), &clips::Book::default(), None);
+        panel.naming = Some(text);
+        panel.title = existing;
+        (self.picker, self.passwords, self.arranger) = (None, None, None);
+        self.clips = Some(panel);
+        self.annotating = Some((id, start, end));
+        self.reset_blink();
+        self.window.request_redraw();
     }
 
     /// Handle a key press while the paste history or snippets are open.
@@ -2141,6 +2476,89 @@ impl State {
     }
 
     /// Recompute pane rectangles and resize terminals/PTYs to match.
+    /// The window less its tab bar and status bar.
+    fn bars_area(&self) -> Rect {
+        let (width, height) = (self.config.width as f32, self.config.height as f32);
+        let mut area = Rect { x: 0.0, y: 0.0, w: width, h: height };
+        for bar in [self.tab_bar(), self.status_bar()].into_iter().flatten() {
+            area.h = (area.h - bar.h).max(1.0);
+            if bar.y <= area.y {
+                area.y += bar.h;
+            }
+        }
+        area
+    }
+
+    /// Where the toolbelt is, while it shows.
+    fn belt_rect(&self) -> Option<Rect> {
+        self.belt.as_ref()?;
+        let area = self.bars_area();
+        let w = toolbelt::width(self.config.width as f32, self.gpu.scale);
+        Some(Rect { x: area.x + area.w - w, w, ..area })
+    }
+
+    fn toggle_toolbelt(&mut self) {
+        self.belt = match self.belt.take() {
+            Some(_) => None,
+            None => Some(toolbelt::Belt::default()),
+        };
+        self.belt_due = Instant::now();
+        self.relayout();
+        self.window.request_redraw();
+    }
+
+    /// What the toolbelt shows of the focused pane: its jobs, now and then,
+    /// and its notes. Returns when to look again.
+    fn belt_tick(&mut self, now: Instant) -> Option<Instant> {
+        self.belt.as_ref()?;
+        if now < self.belt_due {
+            return Some(self.belt_due);
+        }
+        self.belt_due = now + Duration::from_secs(1);
+        let (jobs, notes) = match self.tabs.get(self.active).and_then(|tab| tab.panes.iter().find(|p| p.id == tab.focus)) {
+            Some(pane) => {
+                let jobs = match &pane.io {
+                    Io::Pty(pty) => pty.jobs(8),
+                    Io::Tmux { .. } => Vec::new(),
+                };
+                let spans = pane.term.note_spans();
+                let notes = pane.term.notes.iter().zip(&spans).rev().map(|(note, (a, b))| {
+                    let quote: String = pane.term.selection_text(*a, *b).chars().take(80).collect();
+                    (note.line, note.text.clone(), quote)
+                });
+                (jobs, notes.collect())
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let belt = self.belt.as_mut()?;
+        if belt.jobs != jobs || belt.notes != notes {
+            (belt.jobs, belt.notes) = (jobs, notes);
+            self.window.request_redraw();
+        }
+        Some(self.belt_due)
+    }
+
+    /// A click on a toolbelt entry.
+    fn belt_click(&mut self, item: toolbelt::Item) {
+        match item {
+            toolbelt::Item::Job(..) => {}
+            toolbelt::Item::Note { line, .. } => {
+                if let Some(pane) = self.focused_pane() {
+                    pane.term.reveal_line(line);
+                }
+            }
+            // Typed at the prompt, not run.
+            toolbelt::Item::Dir(dir) => {
+                let text = format!("cd {}", editor::quote(&dir));
+                self.type_into(|_| Some(text.clone()));
+            }
+            toolbelt::Item::Command(command) => {
+                self.type_into(|_| Some(command.clone()));
+            }
+        }
+        self.window.request_redraw();
+    }
+
     fn relayout(&mut self) {
         // While the hotkey window is sliding or hidden, its surface is not
         // the size its terminals are laid out for; it is laid out again
@@ -2149,14 +2567,11 @@ impl State {
             return;
         }
         self.sync_profile();
-        let (width, height) = (self.config.width as f32, self.config.height as f32);
-        // The bars take their strips; the panes share the rest.
-        let mut area = Rect { x: 0.0, y: 0.0, w: width, h: height };
-        for bar in [self.tab_bar(), self.status_bar()].into_iter().flatten() {
-            area.h = (area.h - bar.h).max(1.0);
-            if bar.y <= area.y {
-                area.y += bar.h;
-            }
+        // The bars take their strips and the toolbelt its column; the
+        // panes share the rest.
+        let mut area = self.bars_area();
+        if let Some(belt) = self.belt_rect() {
+            area.w = (area.w - belt.w).max(1.0);
         }
         let gap = self.gpu.scale.round().max(1.0);
         let (profiles, gpu) = (&self.profiles, &mut self.gpu);
@@ -2281,6 +2696,9 @@ impl State {
                 loop {
                     match pty.rx.try_recv() {
                         Ok(PtyMsg::Data(data)) => {
+                            if let Some(coproc) = &mut pane.coproc {
+                                coproc.feed(&data);
+                            }
                             pane.term.feed(&data);
                             fed = true;
                             pane.unsaved = true;
@@ -2304,6 +2722,28 @@ impl State {
                 if !pane.term.responses.is_empty() {
                     let replies = std::mem::take(&mut pane.term.responses);
                     pane.write(replies);
+                }
+                // What the coprocess wrote is typed into the session.
+                let mut ended = None;
+                if let Some(coproc) = &pane.coproc {
+                    let mut typed = Vec::new();
+                    while let Ok(msg) = coproc.output.try_recv() {
+                        match msg {
+                            coprocess::Msg::Data(bytes) => typed.extend(bytes),
+                            coprocess::Msg::Exit(status) => ended = Some(status),
+                        }
+                    }
+                    if !typed.is_empty() {
+                        pane.write(typed);
+                    }
+                }
+                if let Some(status) = ended {
+                    let command = pane.coproc.take().map(|c| c.command.clone()).unwrap_or_default();
+                    let how = match status {
+                        Some(0) | None => "ended".to_string(),
+                        Some(code) => format!("ended (exit {code})"),
+                    };
+                    pane.term.notice(&format!("Coprocess `{command}` {how}."));
                 }
                 // `tmux -CC` is talking in this pane.
                 let term = &mut pane.term;
@@ -2438,7 +2878,7 @@ impl State {
             return;
         }
         // And the paste history and snippets, except for their shortcuts.
-        if self.clips.is_some() && !matches!(bound, Some(Action::Quit | Action::PasteHistory | Action::Snippets | Action::CommandHistory | Action::Autocomplete | Action::OpenQuickly)) {
+        if self.clips.is_some() && !matches!(bound, Some(Action::Quit | Action::PasteHistory | Action::Snippets | Action::CommandHistory | Action::Autocomplete | Action::OpenQuickly | Action::Annotate | Action::Coprocess | Action::AskAi)) {
             self.clips_key(&event, &base);
             return;
         }
@@ -2476,6 +2916,9 @@ impl State {
             return;
         }
         if self.copy_key(&event, &base) {
+            return;
+        }
+        if self.accept_suggestion(&event, mods) {
             return;
         }
         // In the pane tmux is connected through, Esc detaches and nothing
@@ -2899,6 +3342,11 @@ impl State {
             Action::CommandHistory => self.wants_clips = Some(clips::Mode::Commands),
             Action::Autocomplete => self.wants_complete = true,
             Action::OpenQuickly => self.wants_clips = Some(clips::Mode::Quick),
+            Action::Annotate => self.start_annotating(),
+            Action::Toolbelt => self.toggle_toolbelt(),
+            Action::Coprocess => self.toggle_coprocess(),
+            Action::AskAi => self.toggle_ask_ai(),
+            Action::AiChat => self.wants_chat = true,
             Action::Timestamps => self.timestamps = !self.timestamps,
             Action::InstantReplay => self.toggle_replay(),
             Action::BroadcastTab => self.toggle_broadcast(false),
@@ -3188,6 +3636,18 @@ impl State {
             self.window.request_redraw();
             return;
         }
+        if let Some(rect) = self.belt_rect().filter(|r| r.contains(x, y)) {
+            let scale = self.gpu.scale;
+            let rows = self.belt.as_ref().map(|belt| belt.rows(rect, scale)).unwrap_or_default();
+            let item = toolbelt::hit(&rows, x, y).and_then(|i| match &rows[i].kind {
+                toolbelt::Kind::Item(item) => Some(item.clone()),
+                _ => None,
+            });
+            if let (0, Some(item)) = (code, item) {
+                self.belt_click(item);
+            }
+            return;
+        }
         // In a tmux window the panes' sizes are tmux's to decide.
         let resizable = self.tabs.get(self.active).is_some_and(|t| t.tmux.is_none());
         if code == 0 && resizable {
@@ -3358,6 +3818,19 @@ impl State {
         } else if self.link.is_some() {
             self.window.set_cursor(CursorIcon::Pointer);
         }
+        // The note under the pointer, shown in the pane's corner.
+        let calm = self.focused && matches!(self.drag, Drag::None) && self.bar_hover.is_none() && self.find_hover.is_none();
+        let gpu = &self.gpu;
+        let note = self.tabs.get(self.active).filter(|_| calm).and_then(|tab| {
+            let pane = tab.panes.iter().find(|p| p.rect.contains(x, y) && p.replay.is_none())?;
+            let (col, row) = Self::cell_at(gpu, pane, x, y);
+            let text = &pane.term.note_at((pane.term.top_id() + row as i64, col))?.text;
+            Some((pane.id, text.clone()))
+        });
+        if note != self.note_hover {
+            self.note_hover = note;
+            self.window.request_redraw();
+        }
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -3377,6 +3850,21 @@ impl State {
             }
             self.window.set_cursor(CursorIcon::Default);
             return;
+        }
+        if let Some(rect) = self.belt_rect() {
+            let inside = rect.contains(x, y);
+            let scale = self.gpu.scale;
+            if let Some(belt) = &mut self.belt {
+                let hover = inside.then(|| toolbelt::hit(&belt.rows(rect, scale), x, y)).flatten();
+                if hover != belt.hover {
+                    belt.hover = hover;
+                    self.window.request_redraw();
+                }
+            }
+            if inside {
+                self.window.set_cursor(CursorIcon::Default);
+                return;
+            }
         }
         let mods = self.mods;
         let geometry = self.tab_geometry();
@@ -3564,6 +4052,7 @@ impl State {
         let mut insts = std::mem::take(&mut self.insts);
         insts.clear();
         let shift = self.slide_shift();
+        let belt = self.belt_rect().zip(self.belt.as_ref()).map(|(rect, belt)| (rect, belt.rows(rect, self.gpu.scale), belt.hover));
         let gpu = &mut self.gpu;
         gpu.next_frame = None;
         let colors = gpu.config.theme.clone();
@@ -3581,6 +4070,7 @@ impl State {
                 let badge = pane.badge(profile);
                 let replay = pane.replay_bar();
                 let replaying = replay.is_some();
+                let notes = if replaying { Vec::new() } else { pane.term.note_spans() };
                 gpu.pane(
                     &mut insts,
                     &PaneView {
@@ -3600,10 +4090,19 @@ impl State {
                         timestamps: self.timestamps,
                         replay: replay.as_ref().map(|(position, label)| (*position, label.as_str())),
                         maximized: zoomed.then(|| tab.panes.len() - 1),
+                        notes: &notes,
+                        coprocess: pane.coproc.is_some(),
+                        note: self.note_hover.as_ref().filter(|(id, _)| *id == pane.id && !replaying).map(|(_, text)| text.as_str()),
                     },
                 );
                 // Text being composed goes where typing would go: the find
                 // field if it has the keyboard, else the cursor.
+                // An AI suggestion, after the cursor.
+                if let Some((_, _, rest)) = self.ghost.as_ref().filter(|(id, _, _)| *id == pane.id && focused && !replaying) {
+                    if pane.term.display_offset == 0 && self.preedit.is_none() {
+                        gpu.ghost(&mut insts, pane.rect, &pane.term, rest);
+                    }
+                }
                 let composing = self.preedit.as_ref().filter(|_| focused);
                 let in_field = pane.search.as_ref().is_some_and(|s| s.focused);
                 if let Some((text, caret)) = composing.filter(|_| !in_field) {
@@ -3640,6 +4139,11 @@ impl State {
         if let Some((bar, items)) = status {
             statusbar::draw(gpu, &mut insts, bar, &items, self.applied.status_bar_top);
             self.status_shown = items;
+        }
+
+        if let Some((rect, rows, hover)) = &belt {
+            gpu.use_config(&self.applied);
+            toolbelt::draw(gpu, &mut insts, *rect, rows, *hover);
         }
 
         if let Some(picker) = &self.picker {
@@ -3701,6 +4205,37 @@ impl State {
 /// How long the hotkey window keeps still after getting the keyboard focus
 /// before it starts to slide in, in milliseconds.
 const SETTLE_MS: u64 = 60;
+
+/// The last `lines` lines of a terminal's text, each soft-wrapped line once.
+fn screen_text(t: &Terminal, lines: i64) -> String {
+    let end = t.cursor_line();
+    let text: Vec<String> = (end - lines + 1..=end)
+        .filter(|id| t.line(*id).is_some() && !t.line(id - 1).is_some_and(|r| r.wrapped))
+        .filter_map(|id| t.line_text_at(id).map(|(text, _)| text))
+        .collect();
+    text.join("\n").trim().to_string()
+}
+
+/// The command line being typed in a pane, if an AI suggestion may be
+/// asked for it: at a shell prompt (shell integration), with the cursor at
+/// its end, not at a password prompt, and not starting with a space (which
+/// keeps a command out of history, and so out of this).
+fn suggestable(pane: &Pane) -> Option<String> {
+    let Io::Pty(pty) = &pane.io else { return None };
+    if pane.replay.is_some() || pane.term.alt || pane.term.display_offset != 0 || pty.reading_password() == Some(true) {
+        return None;
+    }
+    let line = pane.term.typed()?;
+    if line.starts_with(' ') || line.contains('\n') || line.len() > 500 {
+        return None;
+    }
+    // Nothing after the cursor.
+    let row = pane.term.line(pane.term.cursor_line())?;
+    if row.cells[pane.term.x.min(row.cells.len())..].iter().any(|c| c.c != ' ' && c.c != '\0') || row.wrapped {
+        return None;
+    }
+    Some(line)
+}
 
 /// Diagnostic: `ZERO_SCRIPT="500:split_right;900:type:ls\n;1500:dump"` runs
 /// steps at the given times (milliseconds after launch) in the first
@@ -3812,6 +4347,22 @@ impl State {
                 rest = &rest[used..];
                 self.copy_input(input);
             }
+        } else if let Some(n) = step.strip_prefix("beltclick:").and_then(|n| n.parse::<usize>().ok()) {
+            // A click on the toolbelt's nth entry (headers not counted).
+            if let (Some(rect), Some(belt)) = (self.belt_rect(), &self.belt) {
+                let items: Vec<toolbelt::Item> = belt
+                    .rows(rect, self.gpu.scale)
+                    .into_iter()
+                    .filter_map(|r| match r.kind {
+                        toolbelt::Kind::Item(item) => Some(item),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(item) = items.get(n).cloned() {
+                    eprintln!("toolbelt click: {item:?}");
+                    self.belt_click(item);
+                }
+            }
         } else if let Some((col, row)) = step.strip_prefix("cmdclick:").and_then(|at| at.split_once(',')) {
             // A Cmd+click on that cell of the focused pane.
             let found = match (col.parse::<usize>(), row.parse::<usize>(), self.focused_pane()) {
@@ -3836,10 +4387,15 @@ impl State {
                 let range = sel_range(&pane.term, mode, (pane.term.top_id() + row, col));
                 pane.sel = Some(Selection { mode, anchor: range, start: range.0, end: range.1, active: true });
             }
+        } else if step == "accept_suggestion" {
+            eprintln!("accept suggestion: {}", self.take_suggestion());
         } else if step == "dump" {
             if let Some(panel) = &self.clips {
                 let rows: Vec<(String, String)> = panel.rows().into_iter().map(|(main, note, _)| (main, note)).collect();
                 eprintln!("clips: {:?} filter {:?} selected {} naming {:?} title {:?} rows {rows:?}", panel.mode, panel.filter, panel.selected, panel.naming, panel.title);
+                if panel.mode == clips::Mode::Ai {
+                    eprintln!("ask ai panel: busy {} answer {:?} asked {:?}", panel.busy, panel.answer, panel.asked);
+                }
             } else {
                 eprintln!("clips: closed");
             }
@@ -3861,11 +4417,17 @@ impl State {
                 eprintln!("passwords: closed (asking macOS: {}, not at a password prompt: {echoing})", self.unlocking);
             }
             eprintln!("timestamps: {}", self.timestamps);
+            eprintln!("suggestion: {:?}", self.ghost);
             let layout: Vec<(Vec<usize>, bool)> = self.tabs.iter().map(|tab| (tab.root.leaves(), tab.zoomed)).collect();
             eprintln!("panes: {layout:?} front tab {} closed waiting {}", self.active + 1, self.closed.len());
             if let Some(pane) = self.focused_pane() {
                 let rows: Vec<String> = pane.term.screen_rows().iter().map(|r| r.cells.iter().map(|c| c.c).collect::<String>().trim_end().to_string()).filter(|r| !r.is_empty()).collect();
                 eprintln!("front pane {:?}: {rows:?}", pane.title());
+                eprintln!("notes: {:?} spans {:?}", pane.term.notes, pane.term.note_spans());
+            }
+            if let (Some(rect), Some(belt)) = (self.belt_rect(), &self.belt) {
+                let rows: Vec<String> = belt.rows(rect, self.gpu.scale).iter().map(|r| format!("{:?}", r.kind)).collect();
+                eprintln!("toolbelt {rect:?}: {rows:?}");
             }
             if let Some(pane) = self.focused_pane() {
                 let bar = pane.replay_bar().map(|(position, label)| format!("{position:.2} {label}"));
@@ -4426,6 +4988,8 @@ struct App {
     first_arrangement: Option<String>,
     windows: Vec<State>,
     settings: Option<SettingsWindow>,
+    /// The AI chat, while it is open.
+    chat: Option<chatting::ChatSession>,
     /// The scripting API's socket while it is switched on, the callers
     /// that asked for events, and what they were last told.
     api: Option<api::Server>,
@@ -4517,7 +5081,8 @@ impl App {
         }
         let Some(state) = self.windows.get(from) else { return };
         let (device, queue) = (state.gpu.device.clone(), state.gpu.queue.clone());
-        match SettingsWindow::new(event_loop, &state.instance, &state.adapter, device, queue, &self.store)
+        let form = settings::SettingsUi::new(&self.store);
+        match SettingsWindow::new(event_loop, &state.instance, &state.adapter, device, queue, "Zero Settings", (760.0, 600.0), form)
         {
             Ok(mut settings) => {
                 settings.ui.snippets = self.snippets.list.clone();
@@ -4725,6 +5290,12 @@ impl App {
                 eprintln!("zero: could not save the command history: {e}");
             }
         }
+        if let Some(belt) = &mut state.belt {
+            // The command history's newest directories and commands.
+            let entries = &self.commands.list;
+            belt.dirs = toolbelt::recent(entries.iter().map(|e| e.dir.as_str()), 8);
+            belt.commands = toolbelt::recent(entries.iter().map(|e| e.command.as_str()).filter(|c| !c.contains('\n')), 40);
+        }
         if std::mem::take(&mut state.wants_complete) {
             // Autocomplete: one suggestion is typed straight away, several
             // are listed, none is a beep. The shortcut again closes the list.
@@ -4786,7 +5357,7 @@ impl App {
                     go = Some(key);
                     Ok(())
                 }
-                clips::Request::Paste(_) | clips::Request::Type(_) => Ok(()),
+                clips::Request::Paste(_) | clips::Request::Type(_) | clips::Request::Annotate(_) | clips::Request::Coprocess(_) | clips::Request::AskAi(_) => Ok(()),
             };
             if let Err(e) = saved {
                 eprintln!("zero: could not save snippets: {e}");
@@ -4814,6 +5385,7 @@ impl App {
             state.window.request_redraw();
         }
         let origin = std::mem::take(&mut state.wants_window).then(|| state.origin());
+        let chat = std::mem::take(&mut state.wants_chat);
         if steps != 0 {
             let count = self.windows.len() as isize;
             let next = (index as isize + steps).rem_euclid(count) as usize;
@@ -4833,6 +5405,9 @@ impl App {
         }
         if let Some(key) = go {
             self.go(event_loop, index, &key);
+        }
+        if chat {
+            self.open_chat(event_loop, index);
         }
     }
 
@@ -4934,6 +5509,12 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        // A config file that could not be read is said in the first window.
+        if let Some(problem) = config::problem() {
+            if let Some(pane) = self.windows[0].focused_pane() {
+                pane.term.notice(&format!("zero: {problem}"));
+            }
+        }
         self.sync_hotkey();
         self.sync_api();
         // From here on the session on disk is this run's.
@@ -4993,6 +5574,22 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Wake(id) => id,
             UserEvent::Hotkey => return self.toggle_hotkey_window(event_loop),
             UserEvent::Api(call) => return self.api_call(event_loop, call),
+            UserEvent::Chat(event) => {
+                self.chat_event(event);
+                return;
+            }
+            UserEvent::Suggested(id, serial, line, answer) => {
+                if let Some(state) = self.windows.iter_mut().find(|s| s.window.id() == id) {
+                    state.suggested(serial, line, answer);
+                }
+                return;
+            }
+            UserEvent::Ai(id, serial, answer) => {
+                if let Some(state) = self.windows.iter_mut().find(|s| s.window.id() == id) {
+                    state.ai_answered(serial, answer);
+                }
+                return;
+            }
             UserEvent::Unlocked(id, ok) => {
                 if let Some(state) = self.windows.iter_mut().find(|s| s.window.id() == id) {
                     state.unlocked(ok);
@@ -5007,6 +5604,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.chat.as_ref().is_some_and(|c| c.window.window.id() == id) {
+            let close = self.chat.as_mut().is_some_and(|c| c.window.on_event(&event));
+            self.sync_chat();
+            if close {
+                self.chat = None;
+            }
+            return;
+        }
         if self.settings.as_ref().is_some_and(|s| s.window.id() == id) {
             let close = self.settings.as_mut().is_some_and(|s| s.on_event(&event));
             self.sync_settings();
@@ -5076,6 +5681,32 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 continue;
             }
+            // The AI chat: `chat` opens it, `chat:text` sends, and
+            // `chat_allow`, `chat_always`, `chat_deny` answer what it asks.
+            if step == "chat" {
+                self.open_chat(event_loop, 0);
+                continue;
+            }
+            if let Some(text) = step.strip_prefix("chat:") {
+                self.chat_send(text.replace("\\n", "\n"));
+                continue;
+            }
+            if let Some(how) = step.strip_prefix("chat_").filter(|h| ["allow", "always", "deny"].contains(h)) {
+                let asking = self.chat.as_ref().and_then(|c| {
+                    c.window.ui.entries.iter().find_map(|e| match e {
+                        chat::Entry::Tool { id, status: chat::Status::Asking(_), .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(id) = asking {
+                    self.chat_decide(&id, how != "deny", how == "always");
+                }
+                continue;
+            }
+            if step == "chat_dump" {
+                self.chat_dump();
+                continue;
+            }
             if let Some(state) = self.windows.first_mut() {
                 state.debug_step(&step);
             }
@@ -5114,6 +5745,14 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(at) = state.replay_tick(now) {
                 wake_at(at);
             }
+            // AI suggestions while typing.
+            if let Some(at) = state.suggest_tick(now) {
+                wake_at(at);
+            }
+            // The toolbelt's list of jobs.
+            if let Some(at) = state.belt_tick(now) {
+                wake_at(at);
+            }
             // Panes whose place may have changed: automatic profile switching.
             if let Some(at) = state.switch_tick(now) {
                 wake_at(at);
@@ -5133,6 +5772,16 @@ impl ApplicationHandler<UserEvent> for App {
                             eprintln!("zero: {n} animation frames shown");
                         }
                     }
+                } else {
+                    wake_at(at);
+                }
+            }
+        }
+        if let Some(chat) = &mut self.chat {
+            if let Some(at) = chat.window.repaint_at {
+                if now >= at {
+                    chat.window.repaint_at = None;
+                    chat.window.window.request_redraw();
                 } else {
                     wake_at(at);
                 }
@@ -5188,6 +5837,7 @@ fn main() -> Result<()> {
         let clips = args.iter().position(|a| a == "--clips").and_then(|j| args.get(j + 1)).cloned();
         // `--maximized` marks the pane as maximized over two others.
         let maximized = args.iter().any(|a| a == "--maximized");
+        let toolbelt = args.iter().any(|a| a == "--toolbelt");
         // `--replay` draws the instant replay bar.
         let replay = args.iter().any(|a| a == "--replay");
         // `--timestamps` shows when each line was written.
@@ -5229,7 +5879,11 @@ fn main() -> Result<()> {
                     .collect()
             })
             .unwrap_or_default();
-        return snapshot::run(out, exec, shell, resize, tabs, status, badge, arrangements, passwords, clips, copy, broadcast, timestamps, replay, maximized, smart, find, regex, hover, profiles, split, preedit, time.unwrap_or(0), &store);
+        return snapshot::run(out, exec, shell, resize, tabs, status, badge, arrangements, passwords, clips, copy, broadcast, timestamps, replay, maximized, smart, find, regex, hover, profiles, split, preedit, toolbelt, time.unwrap_or(0), &store);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--snapshot-chat") {
+        let out = args.get(i + 1).ok_or_else(|| anyhow!("--snapshot-chat needs an output path"))?;
+        return chat::snapshot(out);
     }
     if let Some(i) = args.iter().position(|a| a == "--snapshot-settings") {
         let out = args.get(i + 1).ok_or_else(|| anyhow!("--snapshot-settings needs an output path"))?;
@@ -5253,7 +5907,7 @@ fn main() -> Result<()> {
     platform::disable_press_and_hold();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let commands = commands::Log::load(config::config_path(), store.default_profile().save_command_history);
-    let mut app = App { proxy: event_loop.create_proxy(), store, first_profile, previous_app: None, hotkey: String::new(), script: debug_script(), book: arrange::Book::load(config::config_path()), last_arrangement: String::new(), first_arrangement, windows: Vec::new(), settings: None, api: None, subscribers: Vec::new(), told: scripting::Told::default(), session: None, next_save: Instant::now(), snippets: clips::Book::load(config::config_path()), history: clips::History::default(), commands };
+    let mut app = App { proxy: event_loop.create_proxy(), store, first_profile, previous_app: None, hotkey: String::new(), script: debug_script(), book: arrange::Book::load(config::config_path()), last_arrangement: String::new(), first_arrangement, windows: Vec::new(), settings: None, chat: None, api: None, subscribers: Vec::new(), told: scripting::Told::default(), session: None, next_save: Instant::now(), snippets: clips::Book::load(config::config_path()), history: clips::History::default(), commands };
     event_loop.run_app(&mut app)?;
     Ok(())
 }

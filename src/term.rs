@@ -99,6 +99,22 @@ pub struct Link {
     pub column: u32,
 }
 
+/// A note on some text (an annotation). It starts `offset` cells into the
+/// soft-wrapped line whose first row is `line`, and covers `len` cells, so
+/// it stays on its text when the line is wrapped differently.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub line: i64,
+    pub offset: usize,
+    pub len: usize,
+    pub text: String,
+}
+
+/// Most notes one terminal keeps, and longest note and span.
+pub const MAX_NOTES: usize = 256;
+pub const MAX_NOTE_TEXT: usize = 1000;
+const MAX_NOTE_CELLS: usize = 10_000;
+
 /// An inline image and the block of cells it was put in. It is drawn over
 /// those of its cells that still carry the [`IMAGE`] flag.
 pub struct Placement {
@@ -213,6 +229,12 @@ fn line_text(cells: &[(Pos, &Cell)], clusters: &[String]) -> (String, Vec<Pos>) 
     (text, at)
 }
 
+/// A note's text: one line, no control characters, bounded.
+pub fn clean_note(text: &str) -> String {
+    let flat: String = text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+    flat.trim().chars().take(MAX_NOTE_TEXT).collect()
+}
+
 /// Append a cell's text: its character, or its whole cluster.
 fn push_cell(text: &mut String, cell: &Cell, clusters: &[String]) {
     match clusters.get((cell.cluster as usize).wrapping_sub(1)) {
@@ -308,6 +330,8 @@ pub struct Terminal {
     pub user_vars: std::collections::HashMap<String, String>,
     /// Prompts and commands, oldest first.
     pub marks: Vec<Mark>,
+    /// Annotations, oldest first; only on the main screen.
+    pub notes: Vec<Note>,
     /// How many commands have finished here, and the last one's status.
     pub commands_done: (u64, Option<i32>),
     /// The shell has reported a command starting, so a prompt with nothing
@@ -423,6 +447,7 @@ impl Terminal {
             cluster_ids: std::collections::HashMap::new(),
             joinable: None,
             marks: Vec::new(),
+            notes: Vec::new(),
             commands_done: (0, None),
             commands_seen: false,
             completed: Vec::new(),
@@ -556,6 +581,7 @@ impl Terminal {
     /// Drop history and everything except the cursor's line (Cmd+K).
     pub fn clear_buffer(&mut self) {
         self.marks.clear();
+        self.notes.clear();
         self.placements.clear();
         self.scrollback.clear();
         self.display_offset = 0;
@@ -646,8 +672,16 @@ impl Terminal {
         let plain = |cell: &Cell| cell.c == ' ' && cell.bg == Color::Default && cell.flags & (INVERSE | UNDERLINE | STRIKE) == 0;
         let mut out = String::new();
         let (mut pen, mut link) = (Cell::default(), 0u16);
+        // Annotations go in as iTerm2's AddAnnotation, just before their
+        // first cell: where each soft-wrapped line starts, and how far in.
+        let first_id = self.total_pushed - self.scrollback.len() as i64;
+        let (mut logical, mut along) = (first_id + start as i64, 0usize);
         for (index, row) in rows[start..end].iter().enumerate() {
             let last = start + index + 1 == end;
+            let id = first_id + (start + index) as i64;
+            if index == 0 || !rows[start + index - 1].wrapped {
+                (logical, along) = (id, 0);
+            }
             // A row that wraps counts to its very end; otherwise the blank
             // cells after its text are not written.
             let used = if row.wrapped && !last {
@@ -655,7 +689,10 @@ impl Terminal {
             } else {
                 row.cells.iter().rposition(|cell| !plain(cell)).map_or(0, |at| at + 1)
             };
-            for cell in &row.cells[..used] {
+            for (x, cell) in row.cells[..used].iter().enumerate() {
+                for note in self.notes.iter().filter(|n| n.line == logical && n.offset == along + x) {
+                    out.push_str(&format!("\x1b]1337;AddAnnotation={}|{}\x07", note.len, note.text));
+                }
                 if cell.flags & NO_TEXT != 0 {
                     continue;
                 }
@@ -690,6 +727,7 @@ impl Terminal {
                     out.push(' ');
                 }
             }
+            along += row.cells.len();
             if !row.wrapped || last {
                 // Plainly, so the new line is not filled with a colour.
                 if (pen.fg, pen.bg, pen.flags) != (Color::Default, Color::Default, 0) {
@@ -965,6 +1003,31 @@ impl Terminal {
                 let host = host.strip_suffix(".local").unwrap_or(host);
                 self.user = (!user.is_empty()).then(|| user.to_string());
                 self.host = (!host.is_empty()).then(|| host.to_string());
+            }
+        } else if let Some(args) = after("AddAnnotation=").or_else(|| after("AddHiddenAnnotation=")) {
+            // `length|message`, or `message[|length[|x|y]]` (iTerm2).
+            let args = String::from_utf8_lossy(args).into_owned();
+            let parts: Vec<&str> = args.splitn(4, '|').collect();
+            let number = |s: Option<&&str>| s.and_then(|s| s.trim().parse::<usize>().ok());
+            let (len, text, at) = match number(parts.first()) {
+                Some(len) if parts.len() > 1 => (Some(len), args[args.find('|').unwrap() + 1..].to_string(), None),
+                _ => {
+                    let at = number(parts.get(2)).zip(number(parts.get(3)));
+                    (number(parts.get(1)), parts[0].to_string(), at)
+                }
+            };
+            if self.alt {
+                return;
+            }
+            let start = match at {
+                Some((x, y)) if x < self.cols && y < self.rows => self.to_logical((self.total_pushed + y as i64, x)),
+                Some(_) => None,
+                // At the cursor; past the end of a row, on the next one.
+                None => self.to_logical((self.cursor_line(), self.x)).map(|(line, offset)| (line, offset + self.wrap_pending as usize)),
+            };
+            let len = len.unwrap_or(self.cols.saturating_sub(self.x)).clamp(1, MAX_NOTE_CELLS);
+            if let Some((line, offset)) = start {
+                self.put_note(Note { line, offset, len, text: clean_note(&text) });
             }
         } else if let Some(dir) = after("CurrentDir=") {
             let dir: String = String::from_utf8_lossy(dir).chars().filter(|c| !c.is_control()).take(4096).collect();
@@ -1455,6 +1518,105 @@ impl Terminal {
         self.total_pushed + self.y as i64
     }
 
+    // ---- annotations --------------------------------------------------------
+
+    /// Where a cell is in its soft-wrapped line: the line's first row, and
+    /// how many cells in.
+    pub fn to_logical(&self, (id, col): Pos) -> Option<(i64, usize)> {
+        self.line(id)?;
+        let mut first = id;
+        let mut offset = col;
+        while id - first < 4096 {
+            match self.line(first - 1) {
+                Some(row) if row.wrapped => {
+                    first -= 1;
+                    offset += row.cells.len();
+                }
+                _ => break,
+            }
+        }
+        Some((first, offset))
+    }
+
+    /// The cell `offset` cells into the soft-wrapped line starting at row
+    /// `line` (the line's last cell, if it is shorter).
+    pub fn from_logical(&self, line: i64, mut offset: usize) -> Option<Pos> {
+        let mut id = line;
+        loop {
+            let row = self.line(id)?;
+            let len = row.cells.len().max(1);
+            if offset < len || !row.wrapped || self.line(id + 1).is_none() {
+                return Some((id, offset.min(len - 1)));
+            }
+            offset -= len;
+            id += 1;
+        }
+    }
+
+    /// Each note's first and last cell, for those still in the history.
+    pub fn note_spans(&self) -> Vec<(Pos, Pos)> {
+        if self.alt {
+            return Vec::new();
+        }
+        let span = |n: &Note| Some((self.from_logical(n.line, n.offset)?, self.from_logical(n.line, n.offset + n.len - 1)?));
+        self.notes.iter().filter_map(span).collect()
+    }
+
+    /// The note on a cell, if any (the newest, where notes overlap).
+    pub fn note_at(&self, pos: Pos) -> Option<&Note> {
+        if self.alt {
+            return None;
+        }
+        let (line, offset) = self.to_logical(pos)?;
+        self.notes.iter().rev().find(|n| n.line == line && offset >= n.offset && offset < n.offset + n.len)
+    }
+
+    /// Note `text` on the cells from `start` to `end` (as far as the end of
+    /// `start`'s soft-wrapped line), replacing notes it overlaps; with no
+    /// text, just remove those.
+    pub fn annotate(&mut self, start: Pos, end: Pos, text: &str) -> bool {
+        if self.alt {
+            return false;
+        }
+        let (Some((line, from)), Some((end_line, to))) = (self.to_logical(start), self.to_logical(end)) else { return false };
+        let to = if end_line == line {
+            to
+        } else {
+            // To the end of the first line.
+            let mut id = line;
+            let mut total = 0;
+            while let Some(row) = self.line(id) {
+                total += row.cells.len();
+                if !row.wrapped {
+                    break;
+                }
+                id += 1;
+            }
+            total.saturating_sub(1)
+        };
+        if to < from {
+            return false;
+        }
+        let len = to - from + 1;
+        self.notes.retain(|n| n.line != line || n.offset + n.len <= from || n.offset >= from + len);
+        let text = clean_note(text);
+        if !text.is_empty() {
+            self.put_note(Note { line, offset: from, len: len.min(MAX_NOTE_CELLS), text });
+        }
+        true
+    }
+
+    fn put_note(&mut self, note: Note) {
+        if note.text.is_empty() {
+            return;
+        }
+        let first = self.total_pushed - self.scrollback.len() as i64;
+        self.notes.retain(|n| n.line >= first && !(n.line == note.line && n.offset == note.offset));
+        self.notes.push(note);
+        let excess = self.notes.len().saturating_sub(MAX_NOTES);
+        self.notes.drain(..excess);
+    }
+
     /// The text of the soft-wrapped line through row `id`, without trailing
     /// blanks, and the cell behind each of its bytes.
     pub fn line_text_at(&self, id: i64) -> Option<(String, Vec<Pos>)> {
@@ -1817,6 +1979,9 @@ impl Terminal {
         };
         for placement in &mut self.placements {
             placement.line = renumber(placement.line);
+        }
+        for note in &mut self.notes {
+            note.line = renumber(note.line);
         }
         for mark in &mut self.marks {
             mark.prompt = renumber(mark.prompt);
@@ -3317,6 +3482,53 @@ mod tests {
         t.resize(12, 2);
         assert_eq!(t.line(0).unwrap().cells[1].fg, Color::Indexed(1));
         assert_eq!(t.line(0).unwrap().cells[9].bg, Color::Indexed(4));
+    }
+
+    #[test]
+    fn annotations_follow_their_text() {
+        let mut t = Terminal::new(10, 4);
+        t.feed(b"hello world wide text\r\n");
+        // "world wide" runs from the first row onto the second.
+        assert!(t.annotate((0, 6), (1, 5), "  a\nnote\x07 "));
+        assert_eq!(t.notes, vec![Note { line: 0, offset: 6, len: 10, text: "a note".into() }]);
+        assert_eq!(t.note_spans(), vec![((0, 6), (1, 5))]);
+        assert_eq!(t.note_at((1, 2)).map(|n| n.text.as_str()), Some("a note"));
+        assert_eq!(t.note_at((0, 5)), None);
+        assert_eq!(t.note_at((1, 6)), None);
+
+        // Rewrapped wider, it is still on "world wide".
+        t.resize(20, 4);
+        assert_eq!(t.note_spans(), vec![((0, 6), (0, 15))]);
+        assert_eq!(t.selection_text((0, 6), (0, 15)), "world wide");
+
+        // Saved with the session and shown again, at another width.
+        let saved = t.transcript(100);
+        let mut back = Terminal::new(8, 4);
+        back.restore(&saved);
+        assert_eq!(back.notes.len(), 1, "{:?}", String::from_utf8_lossy(&saved));
+        let (a, b) = back.note_spans()[0];
+        assert_eq!(back.selection_text(a, b), "world wide");
+        assert_eq!(back.note_at(a).unwrap().text, "a note");
+
+        // A note over part of it replaces it; an empty one removes notes.
+        t.annotate((0, 12), (0, 15), "wide");
+        assert_eq!(t.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["wide"]);
+        t.annotate((0, 0), (0, 19), "");
+        assert!(t.notes.is_empty());
+
+        // Programs can add them, as in iTerm2.
+        let mut p = Terminal::new(20, 4);
+        p.feed(b"ab\x1b]1337;AddAnnotation=3|from a | program\x07cdefg\r\n");
+        assert_eq!(p.notes, vec![Note { line: 0, offset: 2, len: 3, text: "from a | program".into() }]);
+        p.feed(b"\x1b]1337;AddAnnotation=elsewhere|2|5|0\x07");
+        assert_eq!(p.notes[1], Note { line: 0, offset: 5, len: 2, text: "elsewhere".into() });
+        // Not on the alternate screen; and Cmd+K clears them.
+        p.feed(b"\x1b[?1049h\x1b]1337;AddAnnotation=2|alt\x07");
+        assert_eq!(p.notes.len(), 2);
+        assert!(p.note_spans().is_empty());
+        p.feed(b"\x1b[?1049l");
+        p.clear_buffer();
+        assert!(p.notes.is_empty());
     }
 
     #[test]

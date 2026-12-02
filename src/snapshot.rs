@@ -48,6 +48,7 @@ pub fn run(
     profiles: bool,
     split: Option<String>,
     preedit: Option<String>,
+    toolbelt: bool,
     time_ms: u64,
     store: &crate::config::Store,
 ) -> Result<()> {
@@ -160,7 +161,10 @@ pub fn run(
         }
         println!("cwd: {:?}", term.cwd);
     }
-    let width = if other.is_some() { 2 * pane_w + gap } else { pane_w };
+    // With `--toolbelt`, the toolbelt is drawn to the right, with sample
+    // jobs and history and the terminal's own notes.
+    let belt_w = if toolbelt { crate::toolbelt::width(f32::MAX, gpu.scale) as u32 } else { 0 };
+    let width = if other.is_some() { 2 * pane_w + gap } else { pane_w } + belt_w;
     // With `--tabs`, a sample tab bar is drawn above the terminal.
     let bar_h = if tabs { (crate::tabbar::HEIGHT_PT * gpu.scale).round() } else { 0.0 };
     let status_h = if status { (crate::statusbar::HEIGHT_PT * gpu.scale).round() } else { 0.0 };
@@ -201,7 +205,15 @@ pub fn run(
         selection = mode.selection(&term).or(selection);
         mode
     });
+    let notes = term.note_spans();
+    let note = match (&link, hover) {
+        (None, Some((col, row))) => term.note_at((term.top_id() + row as i64, col)).map(|n| n.text.clone()),
+        _ => None,
+    };
     let view = PaneView {
+        coprocess: std::env::var_os("ZERO_SNAPSHOT_COPROCESS").is_some(),
+        notes: &notes,
+        note: note.as_deref(),
         term: &term,
         rect,
         focused: true,
@@ -219,6 +231,10 @@ pub fn run(
         badge: Some(badge.as_str()),
     };
     gpu.pane(&mut insts, &view);
+    // ZERO_SNAPSHOT_GHOST=text shows that AI suggestion after the cursor.
+    if let Ok(ghost) = std::env::var("ZERO_SNAPSHOT_GHOST") {
+        gpu.ghost(&mut insts, rect, &term, &ghost);
+    }
     if let Some(search) = &search {
         if let Some(geo) = crate::findbar::Geometry::new(rect, gpu.scale) {
             crate::findbar::draw(&mut gpu, &mut insts, &geo, search, true, None, preedit.as_deref().unwrap_or(""));
@@ -253,6 +269,9 @@ pub fn run(
             timestamps,
             replay: replay.then_some((0.62, "INSTANT REPLAY    18:07:40    2m 13s ago    frame 62 of 100")),
             maximized: None,
+            notes: &[],
+            note: None,
+            coprocess: false,
         };
         gpu.pane(&mut insts, &view);
         gpu.use_config(&config);
@@ -290,6 +309,19 @@ pub fn run(
         println!("status: {items:?}");
         let bar = Rect { x: 0.0, y: height as f32 - status_h, w: width as f32, h: status_h };
         statusbar::draw(&mut gpu, &mut insts, bar, &items, false);
+    }
+    if toolbelt {
+        let spans = term.note_spans();
+        let belt = crate::toolbelt::Belt {
+            jobs: vec![(48213, "cargo".into()), (48220, "rustc".into())],
+            notes: term.notes.iter().zip(&spans).rev().map(|(n, (a, b))| (n.line, n.text.clone(), term.selection_text(*a, *b))).collect(),
+            dirs: vec![format!("{}/src/zero", std::env::var("HOME").unwrap_or_default()), "/usr/local/etc".into()],
+            commands: vec!["cargo test --offline".into(), "git status".into(), "ssh prod-db1".into()],
+            hover: Some(1),
+        };
+        let rect = Rect { x: (width - belt_w) as f32, y: bar_h, w: belt_w as f32, h: height as f32 - bar_h - status_h };
+        let rows = belt.rows(rect, gpu.scale);
+        crate::toolbelt::draw(&mut gpu, &mut insts, rect, &rows, belt.hover);
     }
 
     // With `--profiles`, the profile picker is shown over the terminal.
@@ -338,6 +370,7 @@ pub fn run(
             "history" | "naming" => Mode::History,
             "commands" => Mode::Commands,
             "complete" => Mode::Complete,
+            "ai" | "ai-asking" => Mode::Ai,
             _ => Mode::Snippets,
         };
         let mut panel = Panel::new(mode, &history, &book, None);
@@ -366,6 +399,16 @@ pub fn run(
             "delete" => {
                 panel.step(1);
                 panel.delete();
+            }
+            "ai" => {
+                panel.push("undo my last commit but keep the changes");
+                panel.asked = panel.title.clone();
+                panel.answer = Some(("git reset --soft HEAD~1".into(), "Moves the branch back one commit and keeps its changes staged.".into()));
+            }
+            "ai-asking" => {
+                panel.push("undo my last commit but keep the changes");
+                panel.busy = true;
+                panel.naming = Some("Asking Claude\u{2026}".into());
             }
             _ => {}
         }
