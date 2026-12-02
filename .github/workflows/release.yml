@@ -1,7 +1,8 @@
 # Builds Zero for macOS (one universal app for Apple silicon and Intel),
 # packages it as a disk image and publishes it as a GitHub release.
 #
-#   Release:  bump `version` in Cargo.toml, commit, then
+#   Release:  bump `version` in Cargo.toml, run `cargo build` so Cargo.lock
+#             follows, commit both, then
 #             git tag v0.2.0 && git push origin v0.2.0
 #   Try it:   Actions → Release → Run workflow. That builds the disk image
 #             and keeps it as a workflow artifact, without making a release.
@@ -43,6 +44,11 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           if [[ "$tag" != "$version" && "$tag" != "$version"-* ]]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          locked="$(grep -A1 '^name = "zero"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+          if [[ "$locked" != "$version" ]]; then
+            echo "::error::Cargo.lock still says zero $locked, Cargo.toml says $version. Run cargo build (or cargo metadata) and commit Cargo.lock."
             exit 1
           fi
 

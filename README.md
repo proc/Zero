@@ -1209,7 +1209,8 @@ protocol (see "Scripting API"), so iTerm2 scripts do not run unchanged.
 `.github/workflows/release.yml` builds a universal app (Apple silicon and
 Intel), runs the tests, packages it with `scripts/package.sh universal` and
 publishes the disk image and its SHA-256 checksum as a GitHub release. To
-release, set `version` in `Cargo.toml`, commit, then tag and push:
+release, set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock`
+picks up the new version, commit both, then tag and push:
 
 ```bash
 git tag v0.2.0 && git push origin v0.2.0
