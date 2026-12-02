@@ -1,9 +1,45 @@
-# zero
+<p align="center">
+  <img src="docs/logo.png" width="128" height="128" alt="Zero's icon: a terminal window showing >0_">
+</p>
 
-A GPU-rendered terminal emulator in Rust, in the spirit of iTerm2: tabs, split
-panes, scrollback, selection, and true colour. Rendering goes through `wgpu`
-(Metal on macOS, Vulkan/DX12 elsewhere): every cell background, glyph, cursor
-and UI element is an instanced quad drawn in one draw call from a glyph atlas.
+<h1 align="center">Zero</h1>
+
+<p align="center">
+  A GPU-rendered terminal for macOS, in the spirit of iTerm2, with AI built in.
+</p>
+
+<p align="center">
+  <a href="https://github.com/proc/Zero/releases/latest">Download</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#ai">AI</a> ·
+  <a href="https://buymeacoffee.com/petertran">Buy me a coffee ☕</a>
+</p>
+
+![Zero with two split panes: a git log and a file list on the left, cargo test passing on the right, tabs in the title bar and a status bar below](docs/screenshots/hero.png)
+
+Zero is a terminal emulator written in Rust. It has tabs, split panes,
+scrollback, selection and true colour. Rendering goes through `wgpu` (Metal on
+macOS, Vulkan/DX12 elsewhere): every cell background, glyph, cursor and UI
+element is an instanced quad drawn in one draw call from a glyph atlas.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/ai.png" alt="Ask AI: a question typed in plain words, and the command it suggests with why"></td>
+    <td width="50%"><img src="docs/screenshots/chat.png" alt="AI chat about the session, asking before it runs a command the safety check flagged"></td>
+  </tr>
+  <tr>
+    <td><b>Ask AI</b> (⌘Y): describe what you want, and get a command typed at the prompt, never run.</td>
+    <td><b>AI chat</b> (⇧⌘Y): it can read the terminal and run commands, asking first when you want it to.</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/belt.png" alt="The toolbelt beside the terminal: jobs, notes, recent directories and commands"></td>
+    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings, Colors tab: presets, basic and ANSI colours, minimum contrast"></td>
+  </tr>
+  <tr>
+    <td><b>Toolbelt</b> (⌥⇧⌘B): running jobs, notes, recent directories and commands.</td>
+    <td><b>Settings</b> (⌘,): profiles, colours, fonts, keys and more, saved as JSON.</td>
+  </tr>
+</table>
 
 If Zero is useful to you, you can [buy me a coffee](https://buymeacoffee.com/petertran) ☕
 

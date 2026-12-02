@@ -63,7 +63,11 @@ pub fn run(
     let config = crate::config::Config { opacity: 1.0, ..config.clone() };
     let mut gpu = Gpu::new(device, queue, format, &config, 2.0)?;
 
-    let (mut cols, mut rows) = (90usize, 28usize);
+    // Diagnostic: ZERO_SNAPSHOT_GRID=<cols>x<rows> sets the terminal's size.
+    let (mut cols, mut rows) = std::env::var("ZERO_SNAPSHOT_GRID")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?))))
+        .unwrap_or((90usize, 28usize));
     let mut term = Terminal::new(cols, rows);
     (term.cell_px, term.px_scale) = ((gpu.cell_w, gpu.cell_h), gpu.scale);
     gpu.clock_offset = Duration::from_millis(time_ms);
@@ -251,8 +255,23 @@ pub fn run(
         gpu.use_config(&crate::config::Config { opacity: 1.0, ..other.clone() });
         let (cols, rows) = gpu.grid_size(right);
         let mut term = Terminal::new(cols, rows);
-        term.feed(DEMO.as_bytes());
-        term.feed(format!("$ # profile: {}", other.name).as_bytes());
+        // Diagnostic: ZERO_SNAPSHOT_SPLIT_EXEC=<command> runs it in this pane.
+        match std::env::var("ZERO_SNAPSHOT_SPLIT_EXEC") {
+            Ok(cmd) => {
+                let argv = vec!["/bin/sh".to_string(), "-c".to_string(), cmd];
+                let pty = Pty::spawn(cols, rows, std::env::current_dir().ok(), Some(argv), &other.term, &[], || {})?;
+                while let Ok(PtyMsg::Data(d)) = pty.rx.recv_timeout(Duration::from_secs(10)) {
+                    term.feed(&d);
+                    if !term.responses.is_empty() {
+                        pty.write(std::mem::take(&mut term.responses));
+                    }
+                }
+            }
+            Err(_) => {
+                term.feed(DEMO.as_bytes());
+                term.feed(format!("$ # profile: {}", other.name).as_bytes());
+            }
+        }
         let view = PaneView {
             term: &term,
             rect: right,
@@ -280,16 +299,29 @@ pub fn run(
         use crate::tabbar::{self, Hit, TabInfo};
         let bar = Rect { x: 0.0, y: 0.0, w: width as f32, h: bar_h };
         let tab = |title, activity, bell| TabInfo { title, activity, bell };
-        let infos = [
+        // Diagnostic: ZERO_SNAPSHOT_TABS="one|*two|three" names the tabs; a
+        // `*` marks the one in front.
+        let named = std::env::var("ZERO_SNAPSHOT_TABS").ok();
+        let names: Vec<(String, bool)> = named
+            .as_deref()
+            .map(|v| v.split('|').map(|t| (t.trim_start_matches('*').to_string(), t.starts_with('*'))).collect())
+            .unwrap_or_default();
+        let mut infos = vec![
             tab("zsh", false, false),
             tab("~/src/esper — nvim src/main.rs", false, false),
             tab("cargo build --release", true, false),
             tab("ssh prod-db-1 🔋 a very long title that has to be truncated somewhere", false, true),
         ];
+        let mut active = 1;
+        if !names.is_empty() {
+            infos = names.iter().map(|(t, _)| tab(t.as_str(), false, false)).collect();
+            active = names.iter().position(|(_, front)| *front).unwrap_or(0);
+        }
         // Title-bar mode leaves room for the window buttons.
         let inset = if config.tabs_in_titlebar { tabbar::TITLEBAR_INSET_PT * gpu.scale } else { 0.0 };
         let geo = tabbar::Geometry::new(bar, infos.len(), gpu.scale, inset);
-        tabbar::draw(&mut gpu, &mut insts, &geo, &infos, 1, Some(Hit::Close(0)), false);
+        let hover = if names.is_empty() { Some(Hit::Close(0)) } else { None };
+        tabbar::draw(&mut gpu, &mut insts, &geo, &infos, active, hover, false);
     }
 
     // With `--status`, the status bar is drawn below the terminal, saying
